@@ -1,0 +1,38 @@
+﻿# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Python virtual environments
+env/
+venv/
+.venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Django
+db.sqlite3
+db.sqlite3-journal
+media/
+staticfiles/
+
+# Testing and coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# IDE and local tooling
+.vscode/
+.idea/
+.codex/
+
+# Local API testing files (review before committing)
+API.DOC.http
+
+# Operating system
+.DS_Store
+Thumbs.db
+desktop.ini
