@@ -367,6 +367,416 @@ class Enrollment(BaseClass):
         )
 
 
+class FeeCategory(BaseClass):
+    school = models.ForeignKey(
+        SchoolProfile,
+        on_delete=models.PROTECT,
+        related_name='fee_categories',
+    )
+    name = models.CharField(max_length=100)
+    description = models.TextField(blank=True)
+    active_name_key = models.GeneratedField(
+        expression=models.Case(
+            models.When(active_status=True, then=models.Value(1)),
+            default=models.Value(None),
+            output_field=models.IntegerField(),
+        ),
+        output_field=models.IntegerField(null=True),
+        db_persist=True,
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['school', 'name', 'active_name_key'],
+                name='unique_active_fee_category_name',
+            ),
+        ]
+        indexes = [models.Index(fields=['school', 'active_status', 'name'])]
+        ordering = ['name']
+
+    def clean(self):
+        super().clean()
+        if self.name is not None:
+            self.name = self.name.strip()
+        if self.active_status and self.school_id and not self.school.active_status:
+            raise ValidationError({'school': 'An active fee category requires an active school.'})
+
+    def save(self, *args, **kwargs):
+        self.full_clean(validate_unique=False, validate_constraints=False)
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f'{self.name} - {self.school.name}'
+
+
+class FeeStructure(BaseClass):
+    school = models.ForeignKey(
+        SchoolProfile,
+        on_delete=models.PROTECT,
+        related_name='fee_structures',
+    )
+    academic_year = models.ForeignKey(
+        AcademicYear,
+        on_delete=models.PROTECT,
+        related_name='fee_structures',
+    )
+    category = models.ForeignKey(
+        FeeCategory,
+        on_delete=models.PROTECT,
+        related_name='fee_structures',
+    )
+    classroom = models.ForeignKey(
+        ClassRoom,
+        on_delete=models.PROTECT,
+        related_name='fee_structures',
+    )
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    due_date = models.DateField(blank=True, null=True)
+    active_structure_key = models.GeneratedField(
+        expression=models.Case(
+            models.When(active_status=True, then=models.Value(1)),
+            default=models.Value(None),
+            output_field=models.IntegerField(),
+        ),
+        output_field=models.IntegerField(null=True),
+        db_persist=True,
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=[
+                    'school', 'academic_year', 'classroom', 'category',
+                    'active_structure_key',
+                ],
+                name='unique_active_fee_structure_scope',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(amount__gt=0),
+                name='fee_structure_amount_positive',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['school', 'academic_year', 'active_status']),
+            models.Index(fields=['classroom', 'category']),
+        ]
+        ordering = ['academic_year_id', 'classroom_id', 'category__name']
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.school_id and self.academic_year_id and self.academic_year.school_id != self.school_id:
+            errors['academic_year'] = 'Academic year must belong to the fee structure school.'
+        if self.school_id and self.category_id and self.category.school_id != self.school_id:
+            errors['category'] = 'Fee category must belong to the fee structure school.'
+        if self.school_id and self.classroom_id and self.classroom.school_id != self.school_id:
+            errors['classroom'] = 'Classroom must belong to the fee structure school.'
+        if self.amount is not None and self.amount <= 0:
+            errors['amount'] = 'Fee amount must be greater than zero.'
+        if self.active_status:
+            if self.school_id and not self.school.active_status:
+                errors['school'] = 'An active fee structure requires an active school.'
+            if self.academic_year_id and not self.academic_year.active_status:
+                errors['academic_year'] = 'An active fee structure requires an active academic year.'
+            if self.category_id and not self.category.active_status:
+                errors['category'] = 'An active fee structure requires an active fee category.'
+            if self.classroom_id and not self.classroom.active_status:
+                errors['classroom'] = 'An active fee structure requires an active classroom.'
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        self.full_clean(validate_unique=False, validate_constraints=False)
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f'{self.category.name} - {self.classroom.name} ({self.amount})'
+
+
+class StudentFee(BaseClass):
+    class PaymentStatusChoices(models.TextChoices):
+        PENDING = 'pending', 'Pending'
+        PARTIAL = 'partial', 'Partially Paid'
+        PAID = 'paid', 'Paid'
+
+    school = models.ForeignKey(
+        SchoolProfile,
+        on_delete=models.PROTECT,
+        related_name='student_fees',
+    )
+    student = models.ForeignKey(
+        Student,
+        on_delete=models.PROTECT,
+        related_name='fee_assignments',
+    )
+    enrollment = models.ForeignKey(
+        Enrollment,
+        on_delete=models.PROTECT,
+        related_name='fee_assignments',
+    )
+    fee_structure = models.ForeignKey(
+        FeeStructure,
+        on_delete=models.PROTECT,
+        related_name='student_fees',
+    )
+    assigned_amount = models.DecimalField(max_digits=10, decimal_places=2)
+    amount_paid = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('0.00'))
+    due_date = models.DateField(blank=True, null=True)
+    payment_status = models.CharField(
+        max_length=10,
+        choices=PaymentStatusChoices.choices,
+        default=PaymentStatusChoices.PENDING,
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['enrollment', 'fee_structure'],
+                name='unique_fee_assignment_per_enrollment',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(assigned_amount__gt=0),
+                name='student_fee_assigned_amount_positive',
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(amount_paid__gte=0)
+                    & models.Q(amount_paid__lte=models.F('assigned_amount'))
+                ),
+                name='student_fee_amount_paid_in_range',
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(payment_status='pending', amount_paid=0)
+                    | models.Q(
+                        payment_status='partial', amount_paid__gt=0,
+                        amount_paid__lt=models.F('assigned_amount'),
+                    )
+                    | models.Q(
+                        payment_status='paid',
+                        amount_paid=models.F('assigned_amount'),
+                    )
+                ),
+                name='student_fee_payment_status_matches_balance',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['school', 'payment_status', 'due_date']),
+            models.Index(fields=['student', 'due_date']),
+        ]
+        ordering = ['due_date', 'student_id', 'pk']
+
+    @property
+    def outstanding_balance(self):
+        return self.assigned_amount - self.amount_paid
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.school_id and self.student_id and self.student.school_id != self.school_id:
+            errors['student'] = 'Student must belong to the student fee school.'
+        if self.enrollment_id and self.student_id and self.enrollment.student_id != self.student_id:
+            errors['enrollment'] = 'Enrollment must belong to the selected student.'
+        if self.fee_structure_id and self.school_id:
+            structure = self.fee_structure
+            if structure.school_id != self.school_id:
+                errors['fee_structure'] = 'Fee structure must belong to the student fee school.'
+            if self.enrollment_id:
+                if self.enrollment.academic_year_id != structure.academic_year_id:
+                    errors['enrollment'] = 'Enrollment academic year must match the fee structure.'
+                if self.enrollment.classroom_id != structure.classroom_id:
+                    errors['enrollment'] = 'Enrollment classroom must match the fee structure.'
+        if self.assigned_amount is not None and self.assigned_amount <= 0:
+            errors['assigned_amount'] = 'Assigned amount must be greater than zero.'
+        if self.amount_paid is not None and self.amount_paid < 0:
+            errors['amount_paid'] = 'Amount paid cannot be negative.'
+        if (
+            self.assigned_amount is not None and self.amount_paid is not None
+            and self.amount_paid > self.assigned_amount
+        ):
+            errors['amount_paid'] = 'Amount paid cannot exceed the assigned amount.'
+        if self.payment_status and self.assigned_amount is not None and self.amount_paid is not None:
+            expected_status = (
+                self.PaymentStatusChoices.PENDING if self.amount_paid == 0
+                else self.PaymentStatusChoices.PAID if self.amount_paid == self.assigned_amount
+                else self.PaymentStatusChoices.PARTIAL
+            )
+            if self.payment_status != expected_status:
+                errors['payment_status'] = 'Payment status must match the outstanding balance.'
+        if self._state.adding:
+            if self.fee_structure_id and not self.fee_structure.active_status:
+                errors['fee_structure'] = 'New assignments require an active fee structure.'
+            if self.fee_structure_id and not self.fee_structure.category.active_status:
+                errors['fee_structure'] = 'New assignments require an active fee category.'
+            if self.fee_structure_id and not self.fee_structure.academic_year.active_status:
+                errors['fee_structure'] = 'New assignments require an active academic year.'
+            if self.enrollment_id:
+                if not self.enrollment.active_status or self.enrollment.status != Enrollment.StatusChoices.ACTIVE:
+                    errors['enrollment'] = 'New fee assignments require an active enrollment.'
+                if not self.enrollment.academic_year.active_status:
+                    errors['enrollment'] = 'New fee assignments require an active academic year.'
+            if self.student_id and not self.student.active_status:
+                errors['student'] = 'New fee assignments require an active student.'
+            if self.fee_structure_id and not self.fee_structure.classroom.active_status:
+                errors['fee_structure'] = 'New assignments require an active classroom.'
+        if self.pk is not None:
+            previous = type(self).objects.filter(pk=self.pk).values(
+                'school_id', 'student_id', 'enrollment_id', 'fee_structure_id',
+                'assigned_amount', 'amount_paid', 'due_date', 'payment_status',
+            ).first()
+            if previous and any((
+                previous['school_id'] != self.school_id,
+                previous['student_id'] != self.student_id,
+                previous['enrollment_id'] != self.enrollment_id,
+                previous['fee_structure_id'] != self.fee_structure_id,
+                previous['assigned_amount'] != self.assigned_amount,
+                previous['amount_paid'] != self.amount_paid,
+                previous['due_date'] != self.due_date,
+                previous['payment_status'] != self.payment_status,
+            )):
+                errors['__all__'] = (
+                    'Student fee financial fields can only be changed through the fee services.'
+                )
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        self.full_clean(validate_unique=False, validate_constraints=False)
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.pk is not None and self.payments.exists():
+            raise ValidationError('Student fees with payment history cannot be deleted.')
+        return super().delete(*args, **kwargs)
+
+    def __str__(self):
+        return f'{self.student} - {self.fee_structure.category.name} ({self.outstanding_balance} outstanding)'
+
+
+class FeePayment(models.Model):
+    class PaymentMethodChoices(models.TextChoices):
+        CASH = 'cash', 'Cash'
+        BANK_TRANSFER = 'bank_transfer', 'Bank Transfer'
+        CHEQUE = 'cheque', 'Cheque'
+        CARD = 'card', 'Card'
+        OTHER = 'other', 'Other'
+
+    school = models.ForeignKey(
+        SchoolProfile,
+        on_delete=models.PROTECT,
+        related_name='fee_payments',
+    )
+    student_fee = models.ForeignKey(
+        StudentFee,
+        on_delete=models.PROTECT,
+        related_name='payments',
+    )
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    payment_date = models.DateField(default=timezone.localdate)
+    payment_method = models.CharField(max_length=20, choices=PaymentMethodChoices.choices)
+    reference_number = models.CharField(max_length=100, blank=True)
+    recorded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name='recorded_fee_payments',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(amount__gt=0),
+                name='fee_payment_amount_positive',
+            ),
+        ]
+        indexes = [models.Index(fields=['school', 'payment_date', 'id'])]
+        ordering = ['-payment_date', '-pk']
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.school_id and self.student_fee_id and self.student_fee.school_id != self.school_id:
+            errors['student_fee'] = 'Student fee must belong to the payment school.'
+        if self.amount is not None and self.amount <= 0:
+            errors['amount'] = 'Payment amount must be greater than zero.'
+        if self.student_fee_id and self.amount is not None:
+            fee = self.student_fee
+            if not fee.active_status:
+                errors['student_fee'] = 'Payments require an active student fee assignment.'
+            if fee.amount_paid + self.amount > fee.assigned_amount:
+                errors['amount'] = 'Payment cannot exceed the outstanding balance.'
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.pk is not None:
+            raise ValidationError('Payment history is immutable and cannot be updated.')
+        self.full_clean(validate_unique=False, validate_constraints=False)
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError('Payment history cannot be deleted.')
+
+    def __str__(self):
+        return f'{self.student_fee} - {self.amount} on {self.payment_date}'
+
+
+class PaymentReceipt(models.Model):
+    school = models.ForeignKey(
+        SchoolProfile,
+        on_delete=models.PROTECT,
+        related_name='payment_receipts',
+    )
+    payment = models.OneToOneField(
+        FeePayment,
+        on_delete=models.PROTECT,
+        related_name='receipt',
+    )
+    receipt_number = models.CharField(max_length=64)
+    issued_at = models.DateTimeField(default=timezone.now)
+    student_name = models.CharField(max_length=301)
+    admission_number = models.CharField(max_length=50)
+    fee_description = models.CharField(max_length=200)
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    payment_date = models.DateField()
+    payment_method = models.CharField(max_length=20, choices=FeePayment.PaymentMethodChoices.choices)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['school', 'receipt_number'],
+                name='unique_receipt_number_per_school',
+            ),
+        ]
+        indexes = [models.Index(fields=['school', 'issued_at', 'id'])]
+        ordering = ['-issued_at', '-pk']
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.school_id and self.payment_id and self.payment.school_id != self.school_id:
+            errors['payment'] = 'Payment must belong to the receipt school.'
+        if self.payment_id and self.amount is not None and self.payment.amount != self.amount:
+            errors['amount'] = 'Receipt amount must match its payment.'
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.pk is not None:
+            raise ValidationError('Issued receipts are immutable and cannot be updated.')
+        self.full_clean(validate_unique=False, validate_constraints=False)
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError('Issued receipts cannot be deleted.')
+
+    def __str__(self):
+        return self.receipt_number
+
+
 class AttendanceRecord(BaseClass):
     class StatusChoices(models.TextChoices):
         PRESENT = 'present', 'Present'
@@ -1359,6 +1769,19 @@ class StudentMark(BaseClass):
                 ))
                 if immutable_relation_changes:
                     errors['enrollment'] = 'A recorded mark cannot be reassigned to another student, enrollment or schedule.'
+                if (
+                    examination
+                    and examination.status != Examination.StatusChoices.PUBLISHED
+                    and any((
+                        previous['marks_obtained'] != self.marks_obtained,
+                        previous['is_absent'] != self.is_absent,
+                        previous['entered_by_id'] != self.entered_by_id,
+                        previous['active_status'] != self.active_status,
+                    ))
+                ):
+                    errors['marks_obtained'] = (
+                        'Recorded mark values and entry metadata cannot be changed through ordinary saves.'
+                    )
                 if examination and examination.status == Examination.StatusChoices.PUBLISHED:
                     mark_changes = any((
                         previous['marks_obtained'] != self.marks_obtained,

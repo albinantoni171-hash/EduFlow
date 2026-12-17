@@ -1,5 +1,8 @@
+from decimal import Decimal
+
 from rest_framework import serializers
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.utils import timezone
 
 from authentication.models import User
 from .models import (
@@ -12,12 +15,17 @@ from .models import (
     ExamResult,
     Examination,
     ExaminationSchedule,
+    FeeCategory,
+    FeePayment,
+    FeeStructure,
     GradeBand,
     GradingScheme,
     Parent,
+    PaymentReceipt,
     PeriodTiming,
     SchoolProfile,
     Student,
+    StudentFee,
     StudentMark,
     StudentParent,
     Subject,
@@ -1715,3 +1723,215 @@ class ExaminationResultSerializer(serializers.ModelSerializer):
 
     def get_student_name(self, result):
         return f'{result.student.first_name} {result.student.last_name}'.strip()
+
+
+class FeeCategorySerializer(serializers.ModelSerializer):
+    school = serializers.IntegerField(source='school_id', read_only=True)
+    active_status = serializers.BooleanField(read_only=True)
+
+    class Meta:
+        model = FeeCategory
+        fields = [
+            'id', 'uuid', 'school', 'name', 'description', 'active_status',
+            'created_at', 'updated_at',
+        ]
+        read_only_fields = ['id', 'uuid', 'school', 'active_status', 'created_at', 'updated_at']
+        validators = []
+
+    def validate(self, attrs):
+        request = self.context['request']
+        candidate = FeeCategory(
+            pk=self.instance.pk if self.instance else None,
+            school=request.user.school,
+            name=attrs.get('name', self.instance.name if self.instance else ''),
+            description=attrs.get('description', self.instance.description if self.instance else ''),
+            active_status=self.instance.active_status if self.instance else True,
+        )
+        try:
+            candidate.full_clean(validate_unique=False, validate_constraints=False)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(
+                exc.message_dict if hasattr(exc, 'message_dict') else exc.messages
+            )
+        return attrs
+
+
+class FeeStructureSerializer(serializers.ModelSerializer):
+    school = serializers.IntegerField(source='school_id', read_only=True)
+    academic_year = serializers.PrimaryKeyRelatedField(queryset=AcademicYear.objects.none())
+    category = serializers.PrimaryKeyRelatedField(queryset=FeeCategory.objects.none())
+    classroom = serializers.PrimaryKeyRelatedField(queryset=ClassRoom.objects.none())
+    academic_year_name = serializers.CharField(source='academic_year.name', read_only=True)
+    category_name = serializers.CharField(source='category.name', read_only=True)
+    classroom_name = serializers.CharField(source='classroom.name', read_only=True)
+    active_status = serializers.BooleanField(read_only=True)
+
+    class Meta:
+        model = FeeStructure
+        fields = [
+            'id', 'uuid', 'school', 'academic_year', 'academic_year_name',
+            'category', 'category_name', 'classroom', 'classroom_name',
+            'amount', 'due_date', 'active_status', 'created_at', 'updated_at',
+        ]
+        read_only_fields = [
+            'id', 'uuid', 'school', 'academic_year_name', 'category_name',
+            'classroom_name', 'active_status', 'created_at', 'updated_at',
+        ]
+        validators = []
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        request = self.context.get('request')
+        if request is not None and request.user.is_authenticated:
+            school_id = request.user.school_id
+            self.fields['academic_year'].queryset = AcademicYear.objects.filter(
+                school_id=school_id, active_status=True,
+            )
+            self.fields['category'].queryset = FeeCategory.objects.filter(
+                school_id=school_id, active_status=True,
+            )
+            self.fields['classroom'].queryset = ClassRoom.objects.filter(
+                school_id=school_id, active_status=True,
+            )
+
+    def validate(self, attrs):
+        request = self.context['request']
+        values = {
+            'school': request.user.school,
+            'academic_year': attrs.get(
+                'academic_year', self.instance.academic_year if self.instance else None,
+            ),
+            'category': attrs.get('category', self.instance.category if self.instance else None),
+            'classroom': attrs.get('classroom', self.instance.classroom if self.instance else None),
+            'amount': attrs.get('amount', self.instance.amount if self.instance else None),
+            'due_date': attrs.get('due_date', self.instance.due_date if self.instance else None),
+            'active_status': self.instance.active_status if self.instance else True,
+        }
+        if all(values[field] is not None for field in ('academic_year', 'category', 'classroom', 'amount')):
+            candidate = FeeStructure(pk=self.instance.pk if self.instance else None, **values)
+            try:
+                candidate.full_clean(validate_unique=False, validate_constraints=False)
+            except DjangoValidationError as exc:
+                raise serializers.ValidationError(
+                    exc.message_dict if hasattr(exc, 'message_dict') else exc.messages
+                )
+        return attrs
+
+
+class StudentFeeSerializer(serializers.ModelSerializer):
+    school = serializers.IntegerField(source='school_id', read_only=True)
+    student = serializers.IntegerField(source='student_id', read_only=True)
+    enrollment = serializers.PrimaryKeyRelatedField(queryset=Enrollment.objects.none())
+    fee_structure = serializers.PrimaryKeyRelatedField(queryset=FeeStructure.objects.none())
+    student_name = serializers.SerializerMethodField()
+    admission_number = serializers.CharField(source='student.admission_number', read_only=True)
+    fee_category = serializers.CharField(source='fee_structure.category.name', read_only=True)
+    assigned_amount = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    amount_paid = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    outstanding_balance = serializers.DecimalField(
+        max_digits=10, decimal_places=2, read_only=True,
+    )
+    payment_status = serializers.CharField(read_only=True)
+
+    class Meta:
+        model = StudentFee
+        fields = [
+            'id', 'uuid', 'school', 'student', 'student_name', 'admission_number',
+            'enrollment', 'fee_structure', 'fee_category', 'assigned_amount',
+            'amount_paid', 'outstanding_balance', 'due_date', 'payment_status',
+            'active_status', 'created_at', 'updated_at',
+        ]
+        read_only_fields = [
+            'id', 'uuid', 'school', 'student', 'student_name', 'admission_number',
+            'fee_category', 'assigned_amount', 'amount_paid', 'outstanding_balance',
+            'payment_status', 'active_status', 'created_at', 'updated_at',
+        ]
+        validators = []
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        request = self.context.get('request')
+        if request is not None and request.user.is_authenticated:
+            school_id = request.user.school_id
+            self.fields['enrollment'].queryset = Enrollment.objects.filter(
+                student__school_id=school_id,
+                student__active_status=True,
+                academic_year__active_status=True,
+                classroom__active_status=True,
+                class_section__active_status=True,
+                active_status=True,
+                status=Enrollment.StatusChoices.ACTIVE,
+            ).select_related('student')
+            self.fields['fee_structure'].queryset = FeeStructure.objects.filter(
+                school_id=school_id,
+                active_status=True,
+                academic_year__active_status=True,
+                category__active_status=True,
+                classroom__active_status=True,
+            ).select_related('academic_year', 'category', 'classroom')
+
+    def get_student_name(self, instance):
+        return f'{instance.student.first_name} {instance.student.last_name}'.strip()
+
+    def validate(self, attrs):
+        request = self.context['request']
+        enrollment = attrs.get('enrollment')
+        structure = attrs.get('fee_structure')
+        if enrollment is not None and structure is not None:
+            candidate = StudentFee(
+                school=request.user.school,
+                student=enrollment.student,
+                enrollment=enrollment,
+                fee_structure=structure,
+                assigned_amount=structure.amount,
+                amount_paid=Decimal('0.00'),
+                due_date=structure.due_date,
+                payment_status=StudentFee.PaymentStatusChoices.PENDING,
+            )
+            try:
+                candidate.full_clean(validate_unique=False, validate_constraints=False)
+            except DjangoValidationError as exc:
+                raise serializers.ValidationError(
+                    exc.message_dict if hasattr(exc, 'message_dict') else exc.messages
+                )
+        return attrs
+
+
+class FeePaymentCreateSerializer(serializers.Serializer):
+    amount = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal('0.01'))
+    payment_date = serializers.DateField(required=False, default=timezone.localdate)
+    payment_method = serializers.ChoiceField(choices=FeePayment.PaymentMethodChoices.choices)
+    reference_number = serializers.CharField(max_length=100, required=False, allow_blank=True)
+
+
+class FeePaymentSerializer(serializers.ModelSerializer):
+    student_fee = serializers.IntegerField(source='student_fee_id', read_only=True)
+    recorded_by = serializers.IntegerField(source='recorded_by_id', read_only=True)
+    receipt_number = serializers.CharField(source='receipt.receipt_number', read_only=True)
+
+    class Meta:
+        model = FeePayment
+        fields = [
+            'id', 'school', 'student_fee', 'amount', 'payment_date', 'payment_method',
+            'reference_number', 'recorded_by', 'created_at', 'receipt_number',
+        ]
+        read_only_fields = fields
+
+
+class PaymentReceiptSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = PaymentReceipt
+        fields = [
+            'id', 'school_id', 'payment_id', 'receipt_number', 'issued_at',
+            'student_name', 'admission_number', 'fee_description', 'amount',
+            'payment_date', 'payment_method',
+        ]
+        read_only_fields = fields
+
+
+class OutstandingFeeFilterSerializer(serializers.Serializer):
+    academic_year = serializers.IntegerField(required=False, min_value=1)
+    classroom = serializers.IntegerField(required=False, min_value=1)
+    due_before = serializers.DateField(required=False)
+    page = serializers.IntegerField(required=False, min_value=1)
+    page_size = serializers.IntegerField(required=False, min_value=1, max_value=100)

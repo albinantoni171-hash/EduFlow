@@ -20,10 +20,14 @@ from .models import (
     ExamResult,
     Examination,
     ExaminationSchedule,
+    FeePayment,
+    FeeStructure,
     GradeBand,
     GradingScheme,
+    PaymentReceipt,
     SchoolProfile,
     Student,
+    StudentFee,
     StudentMark,
     MarkAudit,
     _lock_school_for_scheduling,
@@ -36,6 +40,14 @@ class ExaminationPublicationError(Exception):
 
 class StudentMarkCorrectionError(Exception):
     """Safe, user-facing failure from a transactional marks correction."""
+
+
+class StudentFeeAssignmentError(Exception):
+    """Safe, user-facing failure from a student fee assignment."""
+
+
+class FeePaymentError(Exception):
+    """Safe, user-facing failure from a transactional fee payment."""
 
 
 @dataclass(frozen=True)
@@ -85,6 +97,8 @@ def _locked_publication_context(examination_or_id):
         )
     except AcademicYear.DoesNotExist as exc:
         raise ExaminationPublicationError('Examination academic year is invalid for its school.') from exc
+    if not academic_year.active_status:
+        raise ExaminationPublicationError('Examination academic year must be active.')
 
     if not examination.grading_scheme_id:
         raise ExaminationPublicationError('An active grading scheme is required before publication.')
@@ -218,7 +232,7 @@ def _locked_publication_context(examination_or_id):
                 )
             total_marks += Decimal('0.00') if mark.is_absent else mark.marks_obtained
             maximum_marks += schedule.maximum_marks
-            if mark.marks_obtained < schedule.pass_marks:
+            if mark.is_absent or mark.marks_obtained < schedule.pass_marks:
                 passed_every_schedule = False
 
         percentage = (total_marks * Decimal('100') / maximum_marks).quantize(
@@ -377,7 +391,11 @@ def correct_student_mark(mark_id, *, marks_obtained, is_absent, reason, changed_
                 raise StudentMarkCorrectionError('Correction must change marks or absence status.')
 
             if examination.status != Examination.StatusChoices.PUBLISHED:
-                corrected.save(update_fields=['marks_obtained', 'is_absent', 'updated_at'])
+                changed = StudentMark.objects.filter(pk=mark.pk).update(
+                    marks_obtained=target_marks, is_absent=target_absent, updated_at=changed_at,
+                )
+                if changed != 1:
+                    raise StudentMarkCorrectionError('Student mark could not be corrected.')
             else:
                 # Follow publication's lock order through marks; then lock the
                 # existing result snapshot before updating either immutable row.
@@ -413,7 +431,7 @@ def correct_student_mark(mark_id, *, marks_obtained, is_absent, reason, changed_
                         raise StudentMarkCorrectionError('Student marks are invalid for result recalculation.')
                     total += Decimal('0.00') if current.is_absent else current.marks_obtained
                     maximum += scheduled.maximum_marks
-                    if current.marks_obtained < scheduled.pass_marks:
+                    if current.is_absent or current.marks_obtained < scheduled.pass_marks:
                         passed = False
                 if maximum <= 0 or examination.grading_scheme_id is None:
                     raise StudentMarkCorrectionError('Published result cannot be recalculated from the current examination setup.')
@@ -441,3 +459,151 @@ def correct_student_mark(mark_id, *, marks_obtained, is_absent, reason, changed_
             return mark, audit
     except IntegrityError as exc:
         raise StudentMarkCorrectionError('Correction conflicted with another marks operation.') from exc
+
+
+def assign_student_fee(*, school_id, enrollment_id, fee_structure_id):
+    """Assign an active fee structure to one active enrollment atomically."""
+    try:
+        with transaction.atomic():
+            school = _lock_school_for_scheduling(school_id)
+            try:
+                enrollment = Enrollment.objects.select_for_update().select_related(
+                    'student', 'academic_year', 'classroom', 'class_section',
+                ).get(pk=enrollment_id, student__school_id=school.pk)
+                structure = FeeStructure.objects.select_for_update().select_related(
+                    'academic_year', 'category', 'classroom',
+                ).get(pk=fee_structure_id, school_id=school.pk)
+            except (Enrollment.DoesNotExist, FeeStructure.DoesNotExist) as exc:
+                raise StudentFeeAssignmentError('Enrollment or fee structure was not found.') from exc
+
+            if not structure.active_status or not structure.category.active_status:
+                raise StudentFeeAssignmentError('New assignments require an active fee structure and category.')
+            if not structure.academic_year.active_status:
+                raise StudentFeeAssignmentError('New assignments require an active academic year.')
+            if not enrollment.active_status or enrollment.status != Enrollment.StatusChoices.ACTIVE:
+                raise StudentFeeAssignmentError('New assignments require an active enrollment.')
+            if not enrollment.student.active_status:
+                raise StudentFeeAssignmentError('New assignments require an active student.')
+            if enrollment.academic_year_id != structure.academic_year_id:
+                raise StudentFeeAssignmentError('Enrollment academic year does not match the fee structure.')
+            if enrollment.classroom_id != structure.classroom_id:
+                raise StudentFeeAssignmentError('Enrollment classroom does not match the fee structure.')
+            return StudentFee.objects.create(
+                school=school,
+                student=enrollment.student,
+                enrollment=enrollment,
+                fee_structure=structure,
+                assigned_amount=structure.amount,
+                amount_paid=Decimal('0.00'),
+                due_date=structure.due_date,
+                payment_status=StudentFee.PaymentStatusChoices.PENDING,
+            )
+    except IntegrityError as exc:
+        raise StudentFeeAssignmentError('This fee structure is already assigned to the enrollment.') from exc
+
+
+def record_fee_payment(
+    *, school_id, student_fee_id, amount, payment_date, payment_method,
+    reference_number='', recorded_by,
+):
+    """Record one immutable payment and issue its receipt atomically.
+
+    The school row is the shared serialization point for financial writes;
+    the student-fee row is also locked while the outstanding balance is checked.
+    """
+    if isinstance(amount, float):
+        raise FeePaymentError('Payment amounts must use decimal values.')
+    try:
+        amount = Decimal(str(amount))
+    except Exception as exc:
+        raise FeePaymentError('A valid decimal payment amount is required.') from exc
+    if not amount.is_finite() or amount <= 0:
+        raise FeePaymentError('Payment amount must be greater than zero.')
+    if amount != amount.quantize(Decimal('0.01')):
+        raise FeePaymentError('Payment amount cannot have more than two decimal places.')
+
+    try:
+        with transaction.atomic():
+            school = _lock_school_for_scheduling(school_id)
+            try:
+                student_fee = StudentFee.objects.select_for_update().get(
+                    pk=student_fee_id,
+                    school_id=school.pk,
+                )
+            except StudentFee.DoesNotExist as exc:
+                raise FeePaymentError('Student fee assignment was not found.') from exc
+
+            if not student_fee.active_status:
+                raise FeePaymentError('Payments require an active student fee assignment.')
+            if (
+                student_fee.student.school_id != school.pk
+                or student_fee.enrollment.student_id != student_fee.student_id
+                or student_fee.fee_structure.school_id != school.pk
+                or student_fee.enrollment.academic_year_id != student_fee.fee_structure.academic_year_id
+                or student_fee.enrollment.classroom_id != student_fee.fee_structure.classroom_id
+            ):
+                raise FeePaymentError('Student fee assignment is inconsistent with its school or enrollment.')
+            if (
+                not student_fee.student.active_status
+                or not student_fee.enrollment.active_status
+                or student_fee.enrollment.status != Enrollment.StatusChoices.ACTIVE
+                or not student_fee.enrollment.academic_year.active_status
+                or not student_fee.fee_structure.active_status
+                or not student_fee.fee_structure.academic_year.active_status
+                or not student_fee.fee_structure.category.active_status
+                or not student_fee.fee_structure.classroom.active_status
+            ):
+                raise FeePaymentError('Payments require an active student, enrollment, academic year and fee structure.')
+            if recorded_by.school_id != school.pk or recorded_by.role not in {'school_admin', 'accountant'}:
+                raise FeePaymentError('Only a school administrator or accountant may record payments.')
+
+            outstanding = student_fee.outstanding_balance
+            if amount > outstanding:
+                raise FeePaymentError('Payment cannot exceed the outstanding balance.')
+
+            payment = FeePayment.objects.create(
+                school=school,
+                student_fee=student_fee,
+                amount=amount,
+                payment_date=payment_date,
+                payment_method=payment_method,
+                reference_number=reference_number,
+                recorded_by=recorded_by,
+            )
+            structure = student_fee.fee_structure
+            receipt_number = f'RCPT-{school.pk}-{payment.pk:012d}'
+            PaymentReceipt.objects.create(
+                school=school,
+                payment=payment,
+                receipt_number=receipt_number,
+                student_name=f'{student_fee.student.first_name} {student_fee.student.last_name}'.strip(),
+                admission_number=student_fee.student.admission_number,
+                fee_description=(
+                    f'{structure.category.name} - {structure.classroom.name} '
+                    f'({structure.academic_year.name})'
+                )[:200],
+                amount=payment.amount,
+                payment_date=payment.payment_date,
+                payment_method=payment.payment_method,
+            )
+
+            new_amount_paid = student_fee.amount_paid + payment.amount
+            new_status = (
+                StudentFee.PaymentStatusChoices.PAID
+                if new_amount_paid == student_fee.assigned_amount
+                else StudentFee.PaymentStatusChoices.PARTIAL
+            )
+            updated = StudentFee.objects.filter(
+                pk=student_fee.pk,
+                amount_paid=student_fee.amount_paid,
+            ).update(
+                amount_paid=new_amount_paid,
+                payment_status=new_status,
+                updated_at=timezone.now(),
+            )
+            if updated != 1:
+                raise FeePaymentError('Student fee balance changed during payment recording.')
+
+            return FeePayment.objects.select_related('receipt', 'student_fee').get(pk=payment.pk)
+    except IntegrityError as exc:
+        raise FeePaymentError('Payment could not be recorded because of a conflicting financial record.') from exc

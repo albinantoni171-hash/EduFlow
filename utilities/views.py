@@ -5,13 +5,14 @@ from rest_framework import status
 from rest_framework.permissions import BasePermission
 from rest_framework.pagination import PageNumberPagination
 from django.db import IntegrityError, transaction
-from django.db.models import Count, Exists, F, OuterRef, Q, Window
+from django.db.models import Count, Exists, F, OuterRef, Q, Sum, Window
 from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from django.db.models.functions import RowNumber
 from django.utils import timezone
 from calendar import monthrange
 from datetime import date
+from decimal import Decimal
 from authentication.permissions import IsSchoolAdmin
 from authentication.models import User
 from .serializers import (
@@ -42,6 +43,13 @@ from .serializers import (
     BulkStudentMarkSerializer,
     MarkCorrectionSerializer,
     ExaminationResultSerializer,
+    FeeCategorySerializer,
+    FeePaymentCreateSerializer,
+    FeePaymentSerializer,
+    FeeStructureSerializer,
+    OutstandingFeeFilterSerializer,
+    PaymentReceiptSerializer,
+    StudentFeeSerializer,
 )
 from .models import (
     AcademicYear,
@@ -53,12 +61,17 @@ from .models import (
     ExamResult,
     Examination,
     ExaminationSchedule,
+    FeeCategory,
+    FeePayment,
+    FeeStructure,
     GradeBand,
     GradingScheme,
     Parent,
+    PaymentReceipt,
     PeriodTiming,
     SchoolProfile,
     Student,
+    StudentFee,
     StudentParent,
     Subject,
     TimetableEntry,
@@ -66,7 +79,14 @@ from .models import (
     ExaminationSchedule,
     _lock_school_for_scheduling,
 )
-from .services import StudentMarkCorrectionError, correct_student_mark
+from .services import (
+    FeePaymentError,
+    StudentFeeAssignmentError,
+    StudentMarkCorrectionError,
+    assign_student_fee,
+    correct_student_mark,
+    record_fee_payment,
+)
 from .services import ExaminationPublicationError, publish_examination
 
 
@@ -147,6 +167,68 @@ class ExaminationResultPagination(PageNumberPagination):
     page_size = 50
     page_size_query_param = 'page_size'
     max_page_size = 100
+
+
+class FeePagination(PageNumberPagination):
+    page_size = 50
+    page_size_query_param = 'page_size'
+    max_page_size = 100
+
+
+def _fee_user_active(user):
+    return bool(
+        user.is_authenticated and user.is_active and user.school_id
+        and user.school.active_status
+    )
+
+
+class FeeStaffReadPermission(BasePermission):
+    def has_permission(self, request, view):
+        return _fee_user_active(request.user) and request.user.role in {
+            'school_admin', 'accountant', 'principal',
+        }
+
+
+class FeeStaffWritePermission(BasePermission):
+    def has_permission(self, request, view):
+        return _fee_user_active(request.user) and request.user.role in {
+            'school_admin', 'accountant',
+        }
+
+
+class FeeRecordPermission(BasePermission):
+    def has_permission(self, request, view):
+        user = request.user
+        if not _fee_user_active(user):
+            return False
+        if request.method in {'GET', 'HEAD', 'OPTIONS'}:
+            return user.role in {'school_admin', 'accountant', 'principal', 'student', 'parent'}
+        return user.role in {'school_admin', 'accountant'}
+
+
+class MyFeePermission(BasePermission):
+    def has_permission(self, request, view):
+        user = request.user
+        return _fee_user_active(user) and user.role in {'student', 'parent'}
+
+
+def _accessible_student_fees(user):
+    queryset = StudentFee.objects.filter(school_id=user.school_id).select_related(
+        'student', 'enrollment', 'enrollment__classroom', 'fee_structure',
+        'fee_structure__category', 'fee_structure__academic_year',
+    )
+    if user.role in {'school_admin', 'accountant', 'principal'}:
+        return queryset
+    if user.role == 'student':
+        return queryset.filter(student__user_id=user.pk, student__active_status=True)
+    if user.role == 'parent':
+        return queryset.filter(
+            student__parent_relationships__parent__user_id=user.pk,
+            student__parent_relationships__parent__active_status=True,
+            student__parent_relationships__active_status=True,
+            student__active_status=True,
+        ).distinct()
+    return queryset.none()
 
 
 def _published_result_queryset(school):
@@ -2287,4 +2369,263 @@ class StaffStudentResultsView(APIView):
         paginator = self.pagination_class()
         page = paginator.paginate_queryset(queryset, request, view=self)
         return paginator.get_paginated_response(ExaminationResultSerializer(page, many=True).data)
+
+
+class FeeCategoryListCreateView(APIView):
+    def get_permissions(self):
+        return [FeeStaffReadPermission() if self.request.method == 'GET' else FeeStaffWritePermission()]
+
+    def get(self, request):
+        queryset = FeeCategory.objects.filter(school_id=request.user.school_id)
+        if request.query_params.get('active') in {'true', 'false'}:
+            queryset = queryset.filter(active_status=request.query_params['active'] == 'true')
+        paginator = FeePagination()
+        page = paginator.paginate_queryset(queryset, request, view=self)
+        return paginator.get_paginated_response(FeeCategorySerializer(page, many=True).data)
+
+    def post(self, request):
+        serializer = FeeCategorySerializer(data=request.data, context={'request': request})
+        serializer.is_valid(raise_exception=True)
+        try:
+            with transaction.atomic():
+                _lock_school_for_scheduling(request.user.school_id)
+                category = FeeCategory(school=request.user.school, **serializer.validated_data)
+                category.save()
+        except (IntegrityError, DjangoValidationError) as exc:
+            return Response({'detail': 'Fee category conflicts with an existing record.'}, status=status.HTTP_409_CONFLICT)
+        return Response(FeeCategorySerializer(category).data, status=status.HTTP_201_CREATED)
+
+
+class FeeCategoryDetailView(APIView):
+    def get_permissions(self):
+        return [FeeStaffReadPermission() if self.request.method == 'GET' else FeeStaffWritePermission()]
+
+    def _get(self, request, pk):
+        return FeeCategory.objects.filter(pk=pk, school_id=request.user.school_id).first()
+
+    def get(self, request, pk):
+        obj = self._get(request, pk)
+        return Response(FeeCategorySerializer(obj).data) if obj else Response({'detail': 'Fee category not found.'}, status=404)
+
+    def patch(self, request, pk):
+        obj = self._get(request, pk)
+        if obj is None:
+            return Response({'detail': 'Fee category not found.'}, status=404)
+        serializer = FeeCategorySerializer(obj, data=request.data, partial=True, context={'request': request})
+        serializer.is_valid(raise_exception=True)
+        try:
+            with transaction.atomic():
+                _lock_school_for_scheduling(request.user.school_id)
+                obj = FeeCategory.objects.select_for_update().get(pk=pk, school_id=request.user.school_id)
+                for field, value in serializer.validated_data.items():
+                    setattr(obj, field, value)
+                obj.save()
+        except (IntegrityError, DjangoValidationError):
+            return Response({'detail': 'Fee category conflicts with an existing record.'}, status=409)
+        return Response(FeeCategorySerializer(obj).data)
+
+    def delete(self, request, pk):
+        with transaction.atomic():
+            _lock_school_for_scheduling(request.user.school_id)
+            obj = FeeCategory.objects.select_for_update().filter(pk=pk, school_id=request.user.school_id).first()
+            if obj is None:
+                return Response({'detail': 'Fee category not found.'}, status=404)
+            obj.active_status = False
+            obj.save(update_fields=['active_status', 'updated_at'])
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class FeeStructureListCreateView(APIView):
+    def get_permissions(self):
+        return [FeeStaffReadPermission() if self.request.method == 'GET' else FeeStaffWritePermission()]
+
+    def get(self, request):
+        queryset = FeeStructure.objects.filter(school_id=request.user.school_id).select_related('academic_year', 'category', 'classroom')
+        if request.query_params.get('active') in {'true', 'false'}:
+            queryset = queryset.filter(active_status=request.query_params['active'] == 'true')
+        paginator = FeePagination()
+        page = paginator.paginate_queryset(queryset, request, view=self)
+        return paginator.get_paginated_response(FeeStructureSerializer(page, many=True).data)
+
+    def post(self, request):
+        serializer = FeeStructureSerializer(data=request.data, context={'request': request})
+        serializer.is_valid(raise_exception=True)
+        try:
+            with transaction.atomic():
+                _lock_school_for_scheduling(request.user.school_id)
+                obj = FeeStructure(school=request.user.school, **serializer.validated_data)
+                obj.save()
+        except (IntegrityError, DjangoValidationError):
+            return Response({'detail': 'Fee structure conflicts with an existing record.'}, status=409)
+        return Response(FeeStructureSerializer(obj).data, status=201)
+
+
+class FeeStructureDetailView(APIView):
+    def get_permissions(self):
+        return [FeeStaffReadPermission() if self.request.method == 'GET' else FeeStaffWritePermission()]
+
+    def _get(self, request, pk):
+        return FeeStructure.objects.select_related('academic_year', 'category', 'classroom').filter(pk=pk, school_id=request.user.school_id).first()
+
+    def get(self, request, pk):
+        obj = self._get(request, pk)
+        return Response(FeeStructureSerializer(obj).data) if obj else Response({'detail': 'Fee structure not found.'}, status=404)
+
+    def patch(self, request, pk):
+        obj = self._get(request, pk)
+        if obj is None:
+            return Response({'detail': 'Fee structure not found.'}, status=404)
+        serializer = FeeStructureSerializer(obj, data=request.data, partial=True, context={'request': request})
+        serializer.is_valid(raise_exception=True)
+        try:
+            with transaction.atomic():
+                _lock_school_for_scheduling(request.user.school_id)
+                obj = FeeStructure.objects.select_for_update().get(pk=pk, school_id=request.user.school_id)
+                for field, value in serializer.validated_data.items():
+                    setattr(obj, field, value)
+                obj.save()
+        except (IntegrityError, DjangoValidationError):
+            return Response({'detail': 'Fee structure conflicts with an existing record.'}, status=409)
+        return Response(FeeStructureSerializer(obj).data)
+
+    def delete(self, request, pk):
+        with transaction.atomic():
+            _lock_school_for_scheduling(request.user.school_id)
+            obj = FeeStructure.objects.select_for_update().filter(pk=pk, school_id=request.user.school_id).first()
+            if obj is None:
+                return Response({'detail': 'Fee structure not found.'}, status=404)
+            obj.active_status = False
+            obj.save(update_fields=['active_status', 'updated_at'])
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class StudentFeeListCreateView(APIView):
+    permission_classes = [FeeRecordPermission]
+
+    def get(self, request):
+        queryset = _accessible_student_fees(request.user).order_by('due_date', 'pk')
+        paginator = FeePagination()
+        page = paginator.paginate_queryset(queryset, request, view=self)
+        return paginator.get_paginated_response(StudentFeeSerializer(page, many=True).data)
+
+    def post(self, request):
+        if request.user.role not in {'school_admin', 'accountant'}:
+            return Response({'detail': 'You do not have permission to perform this action.'}, status=403)
+        serializer = StudentFeeSerializer(data=request.data, context={'request': request})
+        serializer.is_valid(raise_exception=True)
+        try:
+            obj = assign_student_fee(
+                school_id=request.user.school_id,
+                enrollment_id=serializer.validated_data['enrollment'].pk,
+                fee_structure_id=serializer.validated_data['fee_structure'].pk,
+            )
+        except StudentFeeAssignmentError as exc:
+            return Response({'detail': str(exc)}, status=409)
+        return Response(StudentFeeSerializer(obj).data, status=201)
+
+
+class StudentFeeDetailView(APIView):
+    permission_classes = [FeeRecordPermission]
+
+    def get(self, request, pk):
+        obj = _accessible_student_fees(request.user).filter(pk=pk).first()
+        if obj is None:
+            return Response({'detail': 'Student fee assignment not found.'}, status=404)
+        return Response(StudentFeeSerializer(obj).data)
+
+
+class StudentFeePaymentsView(APIView):
+    permission_classes = [FeeRecordPermission]
+
+    def get(self, request, student_fee_id):
+        fee = _accessible_student_fees(request.user).filter(pk=student_fee_id).first()
+        if fee is None:
+            return Response({'detail': 'Student fee assignment not found.'}, status=404)
+        queryset = FeePayment.objects.filter(student_fee_id=fee.pk, school_id=request.user.school_id).select_related('receipt')
+        paginator = FeePagination()
+        page = paginator.paginate_queryset(queryset, request, view=self)
+        return paginator.get_paginated_response(FeePaymentSerializer(page, many=True).data)
+
+    def post(self, request, student_fee_id):
+        if request.user.role not in {'school_admin', 'accountant'}:
+            return Response({'detail': 'You do not have permission to perform this action.'}, status=403)
+        fee = StudentFee.objects.filter(pk=student_fee_id, school_id=request.user.school_id).only('pk').first()
+        if fee is None:
+            return Response({'detail': 'Student fee assignment not found.'}, status=404)
+        serializer = FeePaymentCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            payment = record_fee_payment(
+                school_id=request.user.school_id, student_fee_id=fee.pk,
+                recorded_by=request.user, **serializer.validated_data,
+            )
+        except FeePaymentError as exc:
+            return Response({'detail': str(exc)}, status=400)
+        return Response(FeePaymentSerializer(payment).data, status=201)
+
+
+class FeeReceiptDetailView(APIView):
+    permission_classes = [FeeRecordPermission]
+
+    def get(self, request, receipt_id):
+        fee_ids = _accessible_student_fees(request.user).values('pk')
+        receipt = PaymentReceipt.objects.select_related('payment').filter(
+            pk=receipt_id, school_id=request.user.school_id,
+            payment__student_fee_id__in=fee_ids,
+        ).first()
+        if receipt is None:
+            return Response({'detail': 'Receipt not found.'}, status=404)
+        return Response(PaymentReceiptSerializer(receipt).data)
+
+
+class MyFeeSummaryView(APIView):
+    permission_classes = [MyFeePermission]
+
+    def get(self, request):
+        fees = _accessible_student_fees(request.user).filter(active_status=True).order_by('student_id', 'due_date', 'pk')
+        rows = list(fees)
+        by_student = {}
+        for fee in rows:
+            entry = by_student.setdefault(fee.student_id, {
+                'student_id': fee.student_id,
+                'student_name': f'{fee.student.first_name} {fee.student.last_name}'.strip(),
+                'assigned_amount': Decimal('0.00'), 'amount_paid': Decimal('0.00'),
+                'outstanding_balance': Decimal('0.00'), 'fees': [],
+            })
+            entry['assigned_amount'] += fee.assigned_amount
+            entry['amount_paid'] += fee.amount_paid
+            entry['outstanding_balance'] += fee.outstanding_balance
+            entry['fees'].append(StudentFeeSerializer(fee).data)
+        result = list(by_student.values())
+        return Response({
+            'students': result,
+            'assigned_amount': sum((row['assigned_amount'] for row in result), Decimal('0.00')),
+            'amount_paid': sum((row['amount_paid'] for row in result), Decimal('0.00')),
+            'outstanding_balance': sum((row['outstanding_balance'] for row in result), Decimal('0.00')),
+        })
+
+
+class OutstandingFeeReportView(APIView):
+    permission_classes = [FeeStaffReadPermission]
+
+    def get(self, request):
+        query = OutstandingFeeFilterSerializer(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        filters = query.validated_data
+        queryset = _accessible_student_fees(request.user).filter(
+            active_status=True, fee_structure__active_status=True,
+            fee_structure__academic_year__active_status=True,
+        ).exclude(payment_status=StudentFee.PaymentStatusChoices.PAID)
+        if 'academic_year' in filters:
+            queryset = queryset.filter(fee_structure__academic_year_id=filters['academic_year'])
+        if 'classroom' in filters:
+            queryset = queryset.filter(enrollment__classroom_id=filters['classroom'])
+        if 'due_before' in filters:
+            queryset = queryset.filter(due_date__lte=filters['due_before'])
+        queryset = queryset.order_by('due_date', 'student_id', 'pk')
+        paginator = FeePagination()
+        if 'page_size' in filters:
+            paginator.page_size = filters['page_size']
+        page = paginator.paginate_queryset(queryset, request, view=self)
+        return paginator.get_paginated_response(StudentFeeSerializer(page, many=True).data)
 

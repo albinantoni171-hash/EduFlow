@@ -5,7 +5,7 @@ from django.db.models.deletion import ProtectedError
 from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 from rest_framework import status
-from rest_framework.test import APITestCase
+from rest_framework.test import APIClient, APITestCase
 from unittest import skipUnless
 from unittest.mock import patch
 import threading
@@ -22,6 +22,11 @@ from .models import (
     ExamResult,
     Examination,
     ExaminationSchedule,
+    FeeCategory,
+    FeePayment,
+    FeeStructure,
+    PaymentReceipt,
+    StudentFee,
     GradeBand,
     GradingScheme,
     MarkAudit,
@@ -50,6 +55,9 @@ from .services import (
     calculate_examination_results,
     correct_student_mark,
     publish_examination,
+    assign_student_fee,
+    record_fee_payment,
+    FeePaymentError,
 )
 
 
@@ -1713,6 +1721,43 @@ class StudentMarkModelTests(TestCase):
         self.assertEqual(mark.entered_by_id, self.teacher.pk)
         self.assertEqual(MarkAudit.objects.filter(mark=mark).count(), 0)
 
+    def test_ordinary_save_cannot_change_marks(self):
+        mark = self.create_mark()
+        mark.marks_obtained = Decimal('80.00')
+
+        with self.assertRaises(ValidationError):
+            mark.save()
+
+        mark.refresh_from_db()
+        self.assertEqual(mark.marks_obtained, Decimal('75.00'))
+        self.assertFalse(MarkAudit.objects.filter(mark=mark).exists())
+
+    def test_ordinary_save_cannot_change_absence_status(self):
+        mark = self.create_mark(marks_obtained='0.00', is_absent=True)
+        mark.is_absent = False
+
+        with self.assertRaises(ValidationError):
+            mark.save()
+
+        mark.refresh_from_db()
+        self.assertEqual(mark.marks_obtained, Decimal('0.00'))
+        self.assertTrue(mark.is_absent)
+        self.assertFalse(MarkAudit.objects.filter(mark=mark).exists())
+
+    def test_correction_service_updates_unpublished_mark_and_creates_audit(self):
+        mark = self.create_mark(entered_by=self.teacher)
+
+        updated, audit = correct_student_mark(
+            mark.pk, marks_obtained=Decimal('80.00'), is_absent=None,
+            reason='Verified mark correction', changed_by=self.teacher,
+        )
+
+        updated.refresh_from_db()
+        self.assertEqual(updated.marks_obtained, Decimal('80.00'))
+        self.assertEqual((audit.old_marks, audit.new_marks), (Decimal('75.00'), Decimal('80.00')))
+        self.assertEqual(audit.reason, 'Verified mark correction')
+        self.assertEqual(MarkAudit.objects.filter(mark=mark).count(), 1)
+
     def test_cross_school_student_and_enrollment_mismatches_are_rejected(self):
         with self.assertRaises(ValidationError) as raised:
             self.create_mark(student=self.other_student)
@@ -1949,6 +1994,34 @@ class ExaminationPublicationServiceTests(TestCase):
         self.assertEqual(result.outcome, ExamResult.OutcomeChoices.PASS)
         self.assertFalse(ExamResult.objects.filter(examination=self.examination).exists())
 
+    def test_active_academic_year_allows_examination_publication(self):
+        schedule = self.create_schedule()
+        student, enrollment = self.create_student('RES-ACTIVE-YEAR')
+        self.create_mark(schedule, student, enrollment, '80')
+
+        results = publish_examination(self.examination.pk)
+
+        self.examination.refresh_from_db()
+        self.assertEqual(self.examination.status, Examination.StatusChoices.PUBLISHED)
+        self.assertIsNotNone(self.examination.published_at)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(ExamResult.objects.filter(examination=self.examination).count(), 1)
+
+    def test_inactive_academic_year_rejects_publication_without_side_effects(self):
+        schedule = self.create_schedule()
+        student, enrollment = self.create_student('RES-INACTIVE-YEAR')
+        self.create_mark(schedule, student, enrollment, '80')
+        self.year.active_status = False
+        self.year.save(update_fields=['active_status'])
+
+        with self.assertRaises(ExaminationPublicationError):
+            publish_examination(self.examination.pk)
+
+        self.examination.refresh_from_db()
+        self.assertEqual(self.examination.status, Examination.StatusChoices.SCHEDULED)
+        self.assertIsNone(self.examination.published_at)
+        self.assertFalse(ExamResult.objects.filter(examination=self.examination).exists())
+
     def test_percentage_rounding_uses_decimal_half_up_before_grade_lookup(self):
         self.scheme.grade_bands.all().delete()
         GradeBand.objects.create(
@@ -1979,6 +2052,52 @@ class ExaminationPublicationServiceTests(TestCase):
         self.assertEqual(published_results[0].outcome, ExamResult.OutcomeChoices.FAIL)
         self.assertEqual(self.examination.__class__.objects.get(pk=self.examination.pk).status,
                          Examination.StatusChoices.PUBLISHED)
+
+    def test_absent_student_fails_schedule_with_zero_pass_marks_on_publication(self):
+        schedule = self.create_schedule(passing='0')
+        student, enrollment = self.create_student('RES-ABSENT-ZERO-PASS')
+        self.create_mark(schedule, student, enrollment, '0', is_absent=True)
+
+        result = publish_examination(self.examination.pk)[0]
+
+        self.assertEqual(result.outcome, ExamResult.OutcomeChoices.FAIL)
+
+    def test_present_student_with_zero_marks_passes_zero_pass_mark(self):
+        schedule = self.create_schedule(passing='0')
+        student, enrollment = self.create_student('RES-PRESENT-ZERO-PASS')
+        self.create_mark(schedule, student, enrollment, '0', is_absent=False)
+
+        result = publish_examination(self.examination.pk)[0]
+
+        self.assertEqual(result.outcome, ExamResult.OutcomeChoices.PASS)
+
+    def test_absence_still_fails_after_published_result_correction_recalculation(self):
+        zero_pass_schedule = self.create_schedule(passing='0')
+        other_schedule = self.create_schedule(
+            subject=self.second_subject, maximum='100', passing='40',
+        )
+        student, enrollment = self.create_student('RES-ABSENT-CORRECTION')
+        absent_mark = self.create_mark(
+            zero_pass_schedule, student, enrollment, '0', is_absent=True,
+        )
+        other_mark = self.create_mark(other_schedule, student, enrollment, '50')
+        result = publish_examination(self.examination.pk)[0]
+        self.assertEqual(result.outcome, ExamResult.OutcomeChoices.FAIL)
+        admin = User.objects.create_user(
+            username='results_correction_admin', email='results-correction-admin@example.com',
+            password='StrongTestPassword123!', school=self.school,
+            role=RoleChoices.SCHOOL_ADMIN,
+        )
+
+        correct_student_mark(
+            other_mark.pk, marks_obtained=Decimal('51'), is_absent=None,
+            reason='Verified mark correction', changed_by=admin,
+        )
+
+        result.refresh_from_db()
+        absent_mark.refresh_from_db()
+        self.assertTrue(absent_mark.is_absent)
+        self.assertEqual(result.outcome, ExamResult.OutcomeChoices.FAIL)
 
     def test_missing_marks_block_publication_without_partial_results(self):
         math = self.create_schedule(maximum='60', passing='30')
@@ -2123,6 +2242,10 @@ class ExaminationPublicationConcurrencyTests(TransactionTestCase):
             username='concurrent_result_teacher', email='concurrent-result-teacher@example.com',
             password='StrongTestPassword123!', school=self.school, role=RoleChoices.TEACHER,
         )
+        self.admin = User.objects.create_user(
+            username='concurrent_correction_admin', email='concurrent-correction-admin@example.com',
+            password='StrongTestPassword123!', school=self.school, role=RoleChoices.SCHOOL_ADMIN,
+        )
         self.student = Student.objects.create(
             school=self.school, admission_number='CONCURRENT-001', first_name='Concurrent',
         )
@@ -2135,16 +2258,16 @@ class ExaminationPublicationConcurrencyTests(TransactionTestCase):
             exam_type=Examination.ExamTypeChoices.TERM, start_date='2040-09-01',
             end_date='2040-09-30', status=Examination.StatusChoices.SCHEDULED,
         )
-        scheme = GradingScheme.objects.create(
+        self.scheme = GradingScheme.objects.create(
             school=self.school, academic_year=self.year, name='Concurrent Grades',
         )
-        GradeBand.objects.create(
-            grading_scheme=scheme, grade='F', minimum_percentage='0', maximum_percentage='50',
+        self.fail_band = GradeBand.objects.create(
+            grading_scheme=self.scheme, grade='F', minimum_percentage='0', maximum_percentage='50',
         )
-        GradeBand.objects.create(
-            grading_scheme=scheme, grade='A', minimum_percentage='50', maximum_percentage='100',
+        self.pass_band = GradeBand.objects.create(
+            grading_scheme=self.scheme, grade='A', minimum_percentage='50', maximum_percentage='100',
         )
-        self.examination.grading_scheme = scheme
+        self.examination.grading_scheme = self.scheme
         self.examination.save()
         self.schedule = ExaminationSchedule.objects.create(
             examination=self.examination, class_section=self.section, subject=self.subject,
@@ -2155,6 +2278,369 @@ class ExaminationPublicationConcurrencyTests(TransactionTestCase):
             schedule=self.schedule, student=self.student, enrollment=self.enrollment,
             marks_obtained='80',
         )
+
+    def _run_concurrent_mark_submissions(self, submissions):
+        start = threading.Barrier(len(submissions), timeout=10)
+        outcomes = {}
+        errors = []
+
+        def submit(name, url, payload):
+            db_connection = connections['default']
+            db_connection.close()
+            try:
+                user = User.objects.get(pk=self.teacher.pk)
+                client = APIClient()
+                client.force_authenticate(user=user)
+                start.wait()
+                response = client.post(url, payload, format='json')
+                outcomes[name] = (response.status_code, response.data)
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                db_connection.close()
+
+        threads = [
+            threading.Thread(target=submit, args=(name, url, payload), daemon=True)
+            for name, url, payload in submissions
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(errors, [])
+        self.assertEqual(set(outcomes), {name for name, _, _ in submissions})
+        return outcomes
+
+    def _run_concurrent_mark_corrections(self, corrections):
+        start = threading.Barrier(len(corrections), timeout=10)
+        outcomes = {}
+        errors = []
+        url = reverse('student-mark-correction', args=[self.mark.pk])
+
+        def correct(name, payload):
+            db_connection = connections['default']
+            db_connection.close()
+            try:
+                user = User.objects.get(pk=self.admin.pk)
+                client = APIClient()
+                client.force_authenticate(user=user)
+                start.wait()
+                response = client.patch(url, payload, format='json')
+                outcomes[name] = (response.status_code, response.data)
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                db_connection.close()
+
+        threads = [
+            threading.Thread(target=correct, args=(name, payload), daemon=True)
+            for name, payload in corrections
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(errors, [])
+        self.assertEqual(set(outcomes), {name for name, _ in corrections})
+        return outcomes
+
+    def _run_concurrent_admin_requests(self, requests):
+        start = threading.Barrier(len(requests), timeout=10)
+        outcomes = {}
+        errors = []
+
+        def send(name, method, url, payload):
+            db_connection = connections['default']
+            db_connection.close()
+            try:
+                user = User.objects.get(pk=self.admin.pk)
+                client = APIClient()
+                client.force_authenticate(user=user)
+                start.wait()
+                response = getattr(client, method.lower())(url, payload, format='json')
+                outcomes[name] = (response.status_code, response.data)
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                db_connection.close()
+
+        threads = [
+            threading.Thread(target=send, args=request, daemon=True)
+            for request in requests
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(errors, [])
+        self.assertEqual(set(outcomes), {request[0] for request in requests})
+        return outcomes
+
+    @skipUnless(connection.vendor == 'mysql', 'MySQL row locks are required for these concurrency tests.')
+    def test_concurrent_individual_submissions_create_one_mark(self):
+        self.mark.delete()
+        url = reverse('schedule-marks-list-create', args=[self.schedule.pk])
+        payloads = [
+            ('individual_one', url, {
+                'student': str(self.student.uuid), 'enrollment': str(self.enrollment.uuid),
+                'marks_obtained': '80.00', 'is_absent': False,
+            }),
+            ('individual_two', url, {
+                'student': str(self.student.uuid), 'enrollment': str(self.enrollment.uuid),
+                'marks_obtained': '85.00', 'is_absent': False,
+            }),
+        ]
+
+        responses = self._run_concurrent_mark_submissions(payloads)
+
+        statuses = [response[0] for response in responses.values()]
+        self.assertEqual(statuses.count(201), 1, responses)
+        self.assertEqual(sum(code in (400, 409) for code in statuses), 1, responses)
+        marks = StudentMark.objects.filter(schedule=self.schedule, student=self.student)
+        self.assertEqual(marks.count(), 1)
+        self.assertIn(marks.get().marks_obtained, (Decimal('80.00'), Decimal('85.00')))
+        self.assertFalse(MarkAudit.objects.filter(mark__in=marks).exists())
+
+    @skipUnless(connection.vendor == 'mysql', 'MySQL row locks are required for these concurrency tests.')
+    def test_individual_submission_racing_bulk_submission_is_atomic(self):
+        self.mark.delete()
+        second_student = Student.objects.create(
+            school=self.school, admission_number='CONCURRENT-002', first_name='Second Concurrent',
+        )
+        second_enrollment = Enrollment.objects.create(
+            student=second_student, academic_year=self.year, classroom=self.classroom,
+            class_section=self.section, start_date='2040-06-01',
+        )
+        individual_url = reverse('schedule-marks-list-create', args=[self.schedule.pk])
+        bulk_url = reverse('schedule-marks-bulk-create', args=[self.schedule.pk])
+        individual_payload = {
+            'student': str(self.student.uuid), 'enrollment': str(self.enrollment.uuid),
+            'marks_obtained': '80.00', 'is_absent': False,
+        }
+        bulk_payload = {'marks': [
+            individual_payload,
+            {
+                'student': str(second_student.uuid), 'enrollment': str(second_enrollment.uuid),
+                'marks_obtained': '75.00', 'is_absent': False,
+            },
+        ]}
+        submissions = [
+            ('individual', individual_url, individual_payload),
+            ('bulk', bulk_url, bulk_payload),
+        ]
+
+        responses = self._run_concurrent_mark_submissions(submissions)
+
+        individual_status = responses['individual'][0]
+        bulk_status = responses['bulk'][0]
+        self.assertIn(individual_status, (201, 400, 409), responses)
+        self.assertIn(bulk_status, (201, 400, 409), responses)
+        self.assertEqual(sum(code == 201 for code in (individual_status, bulk_status)), 1, responses)
+        marks = StudentMark.objects.filter(schedule=self.schedule)
+        self.assertEqual(marks.filter(student=self.student).count(), 1)
+        self.assertEqual(marks.filter(student=second_student).count(), int(bulk_status == 201))
+        self.assertEqual(marks.count(), 2 if bulk_status == 201 else 1)
+        self.assertFalse(MarkAudit.objects.filter(mark__in=marks).exists())
+
+    @skipUnless(connection.vendor == 'mysql', 'MySQL row locks are required for these concurrency tests.')
+    def test_concurrent_unpublished_corrections_are_audited_in_lock_order(self):
+        corrections = [
+            ('correction_low', {
+                'marks_obtained': '30.00', 'reason': 'First verified review',
+            }),
+            ('correction_high', {
+                'marks_obtained': '70.00', 'reason': 'Second verified review',
+            }),
+        ]
+
+        responses = self._run_concurrent_mark_corrections(corrections)
+
+        self.assertEqual([response[0] for response in responses.values()], [200, 200], responses)
+        self.mark.refresh_from_db()
+        audits = list(MarkAudit.objects.filter(mark=self.mark).order_by('pk'))
+        self.assertEqual(len(audits), 2)
+        self.assertEqual(audits[0].old_marks, Decimal('80.00'))
+        self.assertIn(audits[0].new_marks, (Decimal('30.00'), Decimal('70.00')))
+        self.assertEqual(audits[1].old_marks, audits[0].new_marks)
+        self.assertNotEqual(audits[1].new_marks, audits[0].new_marks)
+        self.assertEqual(self.mark.marks_obtained, audits[1].new_marks)
+        self.assertEqual(
+            {audit.reason for audit in audits},
+            {'First verified review', 'Second verified review'},
+        )
+        self.assertEqual(
+            {Decimal(str(response[1]['marks_obtained'])) for response in responses.values()},
+            {Decimal('30.00'), Decimal('70.00')},
+        )
+
+        admin_client = APIClient()
+        admin_client.force_authenticate(user=self.admin)
+        response_before_invalid = admin_client.patch(
+            reverse('student-mark-correction', args=[self.mark.pk]),
+            {'marks_obtained': '101.00', 'reason': 'Invalid over-maximum correction'},
+            format='json',
+        )
+        self.assertEqual(response_before_invalid.status_code, 400)
+        self.mark.refresh_from_db()
+        self.assertEqual(self.mark.marks_obtained, audits[1].new_marks)
+        self.assertEqual(MarkAudit.objects.filter(mark=self.mark).count(), 2)
+
+    @skipUnless(connection.vendor == 'mysql', 'MySQL row locks are required for these concurrency tests.')
+    def test_concurrent_published_corrections_keep_mark_result_and_audits_consistent(self):
+        publish_examination(self.examination.pk)
+        self.examination.refresh_from_db()
+        published_at = self.examination.published_at
+        result = ExamResult.objects.get(examination=self.examination, student=self.student)
+
+        corrections = [
+            ('correction_fail', {
+                'marks_obtained': '30.00', 'reason': 'First published review',
+            }),
+            ('correction_pass', {
+                'marks_obtained': '70.00', 'reason': 'Second published review',
+            }),
+        ]
+        responses = self._run_concurrent_mark_corrections(corrections)
+
+        self.assertEqual([response[0] for response in responses.values()], [200, 200], responses)
+        self.mark.refresh_from_db()
+        result.refresh_from_db()
+        self.examination.refresh_from_db()
+        audits = list(MarkAudit.objects.filter(mark=self.mark).order_by('pk'))
+        self.assertEqual(len(audits), 2)
+        self.assertEqual(audits[0].old_marks, Decimal('80.00'))
+        self.assertIn(audits[0].new_marks, (Decimal('30.00'), Decimal('70.00')))
+        self.assertEqual(audits[1].old_marks, audits[0].new_marks)
+        self.assertNotEqual(audits[1].new_marks, audits[0].new_marks)
+        self.assertEqual(self.mark.marks_obtained, audits[1].new_marks)
+        self.assertEqual(
+            {audit.reason for audit in audits},
+            {'First published review', 'Second published review'},
+        )
+        self.assertEqual(result.total_marks, self.mark.marks_obtained)
+        self.assertEqual(result.maximum_marks, self.schedule.maximum_marks)
+        self.assertEqual(
+            result.percentage,
+            (self.mark.marks_obtained * Decimal('100') / self.schedule.maximum_marks).quantize(Decimal('0.01')),
+        )
+        expected_pass = self.mark.marks_obtained >= self.schedule.pass_marks
+        self.assertEqual(
+            result.outcome,
+            ExamResult.OutcomeChoices.PASS if expected_pass else ExamResult.OutcomeChoices.FAIL,
+        )
+        self.assertEqual(result.grade, 'A' if result.percentage >= Decimal('50') else 'F')
+        self.assertEqual(self.examination.published_at, published_at)
+        self.assertEqual(
+            {Decimal(str(response[1]['marks_obtained'])) for response in responses.values()},
+            {Decimal('30.00'), Decimal('70.00')},
+        )
+
+        audit_count = len(audits)
+        saved_mark_value = self.mark.marks_obtained
+        saved_result = (
+            result.total_marks, result.maximum_marks, result.percentage,
+            result.grade, result.outcome, result.calculated_at,
+        )
+        admin_client = APIClient()
+        admin_client.force_authenticate(user=self.admin)
+        failed_response = admin_client.patch(
+            reverse('student-mark-correction', args=[self.mark.pk]),
+            {'marks_obtained': '101.00', 'reason': 'Invalid over-maximum correction'},
+            format='json',
+        )
+        self.assertEqual(failed_response.status_code, 400)
+        self.mark.refresh_from_db()
+        result.refresh_from_db()
+        self.assertEqual(self.mark.marks_obtained, saved_mark_value)
+        self.assertEqual(
+            (result.total_marks, result.maximum_marks, result.percentage,
+             result.grade, result.outcome, result.calculated_at),
+            saved_result,
+        )
+        self.assertEqual(MarkAudit.objects.filter(mark=self.mark).count(), audit_count)
+
+    @skipUnless(connection.vendor == 'mysql', 'MySQL row locks are required for these concurrency tests.')
+    def test_publication_racing_grading_scheme_modification_uses_consistent_scheme(self):
+        requests = [
+            ('publish', 'POST', reverse('examination-publish', args=[self.examination.pk]), {}),
+            ('modify_scheme', 'PATCH', reverse('grading-scheme-detail', args=[self.scheme.pk]), {
+                'description': 'Updated during publication',
+            }),
+        ]
+
+        outcomes = self._run_concurrent_admin_requests(requests)
+
+        publication_status = outcomes['publish'][0]
+        scheme_status = outcomes['modify_scheme'][0]
+        self.assertEqual(publication_status, 200, outcomes)
+        self.assertIn(scheme_status, (200, 400), outcomes)
+        self.scheme.refresh_from_db()
+        self.examination.refresh_from_db()
+        self.assertEqual(self.examination.status, Examination.StatusChoices.PUBLISHED)
+        self.assertEqual(
+            self.scheme.description,
+            'Updated during publication' if scheme_status == 200 else '',
+        )
+        self.assertTrue(self.scheme.validate_complete_coverage())
+        result = ExamResult.objects.get(examination=self.examination, student=self.student)
+        self.assertEqual(result.grade, self.scheme.get_band_for_percentage(result.percentage).grade)
+
+    @skipUnless(connection.vendor == 'mysql', 'MySQL row locks are required for these concurrency tests.')
+    def test_publication_racing_grade_band_modification_uses_consistent_band(self):
+        requests = [
+            ('publish', 'POST', reverse('examination-publish', args=[self.examination.pk]), {}),
+            ('modify_band', 'PATCH', reverse('grade-band-detail', args=[self.pass_band.pk]), {
+                'grade': 'B',
+            }),
+        ]
+
+        outcomes = self._run_concurrent_admin_requests(requests)
+
+        publication_status = outcomes['publish'][0]
+        band_status = outcomes['modify_band'][0]
+        self.assertEqual(publication_status, 200, outcomes)
+        self.assertIn(band_status, (200, 400), outcomes)
+        self.pass_band.refresh_from_db()
+        result = ExamResult.objects.get(examination=self.examination, student=self.student)
+        self.assertEqual(self.pass_band.grade, 'B' if band_status == 200 else 'A')
+        self.assertTrue(self.scheme.validate_complete_coverage())
+        self.assertEqual(result.grade, self.pass_band.grade)
+
+    @skipUnless(connection.vendor == 'mysql', 'MySQL row locks are required for these concurrency tests.')
+    def test_publication_racing_schedule_subject_deactivation_is_serialized(self):
+        requests = [
+            ('publish', 'POST', reverse('examination-publish', args=[self.examination.pk]), {}),
+            ('deactivate_subject', 'PATCH', reverse('subject-detail', args=[self.subject.pk]), {
+                'active_status': False,
+            }),
+        ]
+
+        outcomes = self._run_concurrent_admin_requests(requests)
+
+        publication_status = outcomes['publish'][0]
+        deactivation_status = outcomes['deactivate_subject'][0]
+        self.assertEqual(deactivation_status, 200, outcomes)
+        self.assertIn(publication_status, (200, 400), outcomes)
+        self.subject.refresh_from_db()
+        self.examination.refresh_from_db()
+        result_count = ExamResult.objects.filter(examination=self.examination).count()
+        if publication_status == 200:
+            self.assertFalse(self.subject.active_status)
+            self.assertEqual(self.examination.status, Examination.StatusChoices.PUBLISHED)
+            self.assertEqual(result_count, 1)
+            result = ExamResult.objects.get(examination=self.examination, student=self.student)
+            self.assertEqual(result.total_marks, Decimal('80.00'))
+            self.assertEqual(result.grade, self.scheme.get_band_for_percentage(result.percentage).grade)
+        else:
+            self.assertFalse(self.subject.active_status)
+            self.assertEqual(self.examination.status, Examination.StatusChoices.SCHEDULED)
+            self.assertEqual(result_count, 0)
 
     @skipUnless(connection.vendor == 'mysql', 'MySQL row locks are required for these concurrency tests.')
     def test_concurrent_publication_creates_one_result_snapshot(self):
@@ -6222,13 +6708,51 @@ class StudentMarkAPITests(APITestCase):
     def test_bulk_is_atomic_and_rejects_duplicate_students(self):
         self.client.force_authenticate(self.admin)
         url = reverse('schedule-marks-bulk-create', args=[self.schedule.pk])
-        payload = {'marks': [self.mark_payload(), self.mark_payload(marks_obtained='20.00')]}
-        response = self.client.post(url, payload, format='json')
-        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertEqual(StudentMark.objects.count(), 0)
-        response = self.client.post(url, {'marks': [self.mark_payload()]}, format='json')
+
+        second_student = Student.objects.create(
+            school=self.school, admission_number='MARK-002', first_name='Second Learner',
+        )
+        second_enrollment = Enrollment.objects.create(
+            student=second_student, academic_year=self.year, classroom=self.classroom,
+            class_section=self.section, start_date='2045-06-01',
+        )
+        first_valid = self.mark_payload()
+        second_valid = {
+            'student': str(second_student.uuid),
+            'enrollment': str(second_enrollment.uuid),
+            'marks_obtained': '70.00',
+            'is_absent': False,
+        }
+        invalid_payloads = [
+            ('malformed item shape', {'marks': [first_valid, 'not-an-object']}),
+            ('missing required field', {
+                'marks': [first_valid, {
+                    'student': second_valid['student'],
+                    'enrollment': second_valid['enrollment'],
+                    'is_absent': False,
+                }],
+            }),
+            ('marks exceed schedule maximum', {
+                'marks': [first_valid, {**second_valid, 'marks_obtained': '100.01'}],
+            }),
+            ('negative marks', {
+                'marks': [first_valid, {**second_valid, 'marks_obtained': '-0.01'}],
+            }),
+            ('duplicate student', {
+                'marks': [first_valid, {**first_valid, 'marks_obtained': '70.00'}],
+            }),
+        ]
+
+        for case, payload in invalid_payloads:
+            with self.subTest(case=case):
+                response = self.client.post(url, payload, format='json')
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
+                self.assertTrue(response.data)
+                self.assertEqual(StudentMark.objects.count(), 0)
+
+        response = self.client.post(url, {'marks': [first_valid, second_valid]}, format='json')
         self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
-        self.assertEqual(StudentMark.objects.count(), 1)
+        self.assertEqual(StudentMark.objects.count(), 2)
 
     def test_correction_requires_reason_and_creates_audit(self):
         mark = StudentMark.objects.create(
@@ -6464,3 +6988,171 @@ class ExaminationResultsAPITests(APITestCase):
         self.client.force_authenticate(self.accountant)
         response = self.client.get(reverse('examination-results', args=[self.exam.pk]))
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+
+class FeeManagementAPITests(APITestCase):
+    def setUp(self):
+        self.school = SchoolProfile.objects.create(name='Fee School', address='A', phone='123', email='fee@example.com')
+        self.other_school = SchoolProfile.objects.create(name='Other Fee School', address='B', phone='456', email='otherfee@example.com')
+        self.admin = User.objects.create_user(username='feeadmin', email='feeadmin@example.com', password='Pass123!x', role=RoleChoices.SCHOOL_ADMIN, school=self.school)
+        self.accountant = User.objects.create_user(username='feeaccountant', email='accountant@example.com', password='Pass123!x', role=RoleChoices.ACCOUNTANT, school=self.school)
+        self.principal = User.objects.create_user(username='feeprincipal', email='principal@example.com', password='Pass123!x', role=RoleChoices.PRINCIPAL, school=self.school)
+        self.student_user = User.objects.create_user(username='feestudent', email='studentfee@example.com', password='Pass123!x', role=RoleChoices.STUDENT, school=self.school)
+        self.parent_user = User.objects.create_user(username='feeparent', email='parentfee@example.com', password='Pass123!x', role=RoleChoices.PARENT, school=self.school)
+        self.other_admin = User.objects.create_user(username='otherfeeadmin', email='otheradminfee@example.com', password='Pass123!x', role=RoleChoices.SCHOOL_ADMIN, school=self.other_school)
+        self.year = AcademicYear.objects.create(school=self.school, start_year=2026, end_year=2027)
+        self.classroom = ClassRoom.objects.create(school=self.school, class_number=1)
+        self.section = ClassSection.objects.create(classroom=self.classroom, name='A')
+        self.student = Student.objects.create(school=self.school, admission_number='F001', first_name='Fee', last_name='Student', user=self.student_user)
+        self.enrollment = Enrollment.objects.create(student=self.student, academic_year=self.year, classroom=self.classroom, class_section=self.section)
+        self.parent = Parent.objects.create(school=self.school, first_name='Fee', last_name='Parent', user=self.parent_user)
+        self.relationship = StudentParent.objects.create(student=self.student, parent=self.parent, relationship_type=StudentParent.RelationshipChoices.GUARDIAN)
+        self.category = FeeCategory.objects.create(school=self.school, name='Tuition')
+        self.structure = FeeStructure.objects.create(school=self.school, academic_year=self.year, category=self.category, classroom=self.classroom, amount=Decimal('100.00'))
+        self.fee = assign_student_fee(school_id=self.school.pk, enrollment_id=self.enrollment.pk, fee_structure_id=self.structure.pk)
+
+    def pay(self, amount, actor=None):
+        return record_fee_payment(
+            school_id=self.school.pk, student_fee_id=self.fee.pk,
+            amount=Decimal(amount), payment_date=timezone.localdate(),
+            payment_method=FeePayment.PaymentMethodChoices.CASH,
+            recorded_by=actor or self.admin,
+        )
+
+    def test_partial_full_and_overpayment_keep_ledger_consistent(self):
+        first = self.pay('35.00')
+        self.fee.refresh_from_db()
+        self.assertEqual(first.receipt.amount, Decimal('35.00'))
+        self.assertEqual(self.fee.amount_paid, Decimal('35.00'))
+        self.assertEqual(self.fee.outstanding_balance, Decimal('65.00'))
+        second = self.pay('65.00', self.accountant)
+        self.fee.refresh_from_db()
+        self.assertEqual(self.fee.payment_status, StudentFee.PaymentStatusChoices.PAID)
+        self.assertEqual(self.fee.outstanding_balance, Decimal('0.00'))
+        with self.assertRaises(FeePaymentError):
+            self.pay('0.01')
+        self.assertEqual(FeePayment.objects.filter(student_fee=self.fee).count(), 2)
+        self.assertEqual(PaymentReceipt.objects.filter(payment__student_fee=self.fee).count(), 2)
+        self.assertNotEqual(first.pk, second.pk)
+
+    def test_api_assignment_payment_receipt_and_student_parent_scoping(self):
+        # Second assignment is rejected by uniqueness without creating a duplicate.
+        self.client.force_authenticate(self.admin)
+        response = self.client.post(reverse('student-fee-list-create'), {'enrollment': self.enrollment.pk, 'fee_structure': self.structure.pk}, format='json')
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        payment_response = self.client.post(reverse('student-fee-payments', args=[self.fee.pk]), {
+            'amount': '20.00', 'payment_method': 'cash',
+        }, format='json')
+        self.assertEqual(payment_response.status_code, status.HTTP_201_CREATED)
+        receipt_id = PaymentReceipt.objects.get(payment_id=payment_response.data['id']).pk
+        self.client.force_authenticate(self.student_user)
+        response = self.client.get(reverse('my-fee-summary'))
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['outstanding_balance'], Decimal('80.00'))
+        self.assertEqual(self.client.get(reverse('fee-receipt-detail', args=[receipt_id])).status_code, status.HTTP_200_OK)
+        self.client.force_authenticate(self.parent_user)
+        self.assertEqual(self.client.get(reverse('my-fee-summary')).data['students'][0]['student_id'], self.student.pk)
+        self.client.force_authenticate(self.principal)
+        self.assertEqual(self.client.post(reverse('student-fee-payments', args=[self.fee.pk]), {'amount': '1.00', 'payment_method': 'cash'}, format='json').status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_cross_school_records_are_not_disclosed_and_student_cannot_read_other_student(self):
+        self.client.force_authenticate(self.other_admin)
+        self.assertEqual(self.client.get(reverse('student-fee-detail', args=[self.fee.pk])).status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(self.client.get(reverse('fee-category-detail', args=[self.category.pk])).status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_duplicate_active_category_and_structure_rejected_by_database(self):
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            FeeCategory.objects.create(school=self.school, name=self.category.name)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            FeeStructure.objects.create(school=self.school, academic_year=self.year, category=self.category, classroom=self.classroom, amount=Decimal('25.00'))
+
+    def test_category_soft_deactivation_and_parent_relationship_revocation(self):
+        self.client.force_authenticate(self.admin)
+        response = self.client.delete(reverse('fee-category-detail', args=[self.category.pk]))
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+        self.category.refresh_from_db()
+        self.assertFalse(self.category.active_status)
+        self.client.force_authenticate(self.parent_user)
+        self.assertEqual(self.client.get(reverse('my-fee-summary')).data['outstanding_balance'], Decimal('100.00'))
+        self.relationship.active_status = False
+        self.relationship.save(update_fields=['active_status', 'updated_at'])
+        self.assertEqual(self.client.get(reverse('my-fee-summary')).data['students'], [])
+
+    def test_receipt_failure_rolls_back_payment_and_balance(self):
+        original_save = PaymentReceipt.save
+
+        def fail_save(receipt, *args, **kwargs):
+            if receipt.pk is None:
+                raise IntegrityError('simulated receipt write failure')
+            return original_save(receipt, *args, **kwargs)
+
+        with patch.object(PaymentReceipt, 'save', fail_save):
+            with self.assertRaises(FeePaymentError):
+                self.pay('10.00')
+        self.fee.refresh_from_db()
+        self.assertEqual(self.fee.amount_paid, Decimal('0.00'))
+        self.assertFalse(FeePayment.objects.filter(student_fee=self.fee).exists())
+        self.assertFalse(PaymentReceipt.objects.filter(payment__student_fee=self.fee).exists())
+
+    def test_invalid_payment_amounts_and_student_admin_endpoint_denied(self):
+        self.client.force_authenticate(self.admin)
+        url = reverse('student-fee-payments', args=[self.fee.pk])
+        for amount in ('0.00', '-1.00', '100.01'):
+            response = self.client.post(url, {'amount': amount, 'payment_method': 'cash'}, format='json')
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.client.force_authenticate(self.student_user)
+        response = self.client.post(reverse('fee-category-list-create'), {'name': 'Hack'}, format='json')
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+
+@skipUnless(connection.vendor == 'mysql', 'Fee payment concurrency regression requires MySQL.')
+class ConcurrentFeePaymentTests(TransactionTestCase):
+    reset_sequences = True
+
+    def setUp(self):
+        self.school = SchoolProfile.objects.create(name='Concurrent Fees', address='A', phone='123', email='concurrentfee@example.com')
+        self.user = User.objects.create_user(username='concurrentfeeadmin', email='concurrentfeeadmin@example.com', password='Pass123!x', role=RoleChoices.SCHOOL_ADMIN, school=self.school)
+        self.year = AcademicYear.objects.create(school=self.school, start_year=2026, end_year=2027)
+        self.room = ClassRoom.objects.create(school=self.school, class_number=1)
+        self.section = ClassSection.objects.create(classroom=self.room, name='A')
+        self.student = Student.objects.create(school=self.school, admission_number='CF001', first_name='Concurrent')
+        enrollment = Enrollment.objects.create(student=self.student, academic_year=self.year, classroom=self.room, class_section=self.section)
+        category = FeeCategory.objects.create(school=self.school, name='Tuition')
+        structure = FeeStructure.objects.create(school=self.school, academic_year=self.year, category=category, classroom=self.room, amount=Decimal('100.00'))
+        self.fee = assign_student_fee(school_id=self.school.pk, enrollment_id=enrollment.pk, fee_structure_id=structure.pk)
+
+    def test_parallel_payments_cannot_overpay_balance(self):
+        barrier = threading.Barrier(2)
+        results = []
+        errors = []
+
+        def submit():
+            connections['default'].close()
+            try:
+                user = User.objects.get(pk=self.user.pk)
+                barrier.wait(timeout=10)
+                result = record_fee_payment(
+                    school_id=self.school.pk, student_fee_id=self.fee.pk,
+                    amount=Decimal('70.00'), payment_date=timezone.localdate(),
+                    payment_method=FeePayment.PaymentMethodChoices.CASH, recorded_by=user,
+                )
+                results.append(result.pk)
+            except FeePaymentError as exc:
+                errors.append(str(exc))
+            except Exception as exc:
+                errors.append(f'unexpected: {exc!r}')
+            finally:
+                connections['default'].close()
+
+        threads = [threading.Thread(target=submit) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+        self.assertTrue(all(not thread.is_alive() for thread in threads), 'Payment worker did not finish.')
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(errors), 1)
+        self.fee.refresh_from_db()
+        self.assertEqual(self.fee.amount_paid, Decimal('70.00'))
+        self.assertEqual(FeePayment.objects.filter(student_fee=self.fee).count(), 1)
+        self.assertEqual(PaymentReceipt.objects.filter(payment__student_fee=self.fee).count(), 1)
