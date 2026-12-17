@@ -33,6 +33,22 @@ from .models import (
 )
 
 
+def teacher_has_active_attendance_assignment(teacher, academic_year_id, class_section_id):
+    return TimetableEntry.objects.filter(
+        teacher_id=teacher.pk,
+        teacher__is_active=True,
+        teacher__school_id=teacher.school_id,
+        academic_year_id=academic_year_id,
+        academic_year__school_id=teacher.school_id,
+        academic_year__active_status=True,
+        class_section_id=class_section_id,
+        class_section__active_status=True,
+        class_section__classroom__active_status=True,
+        class_section__classroom__school_id=teacher.school_id,
+        active_status=True,
+    ).exists()
+
+
 class SchoolProfileSerializer(serializers.ModelSerializer):
 
     class Meta:
@@ -1038,6 +1054,18 @@ class AttendanceRecordSerializer(serializers.ModelSerializer):
         if enrollment is None:
             raise serializers.ValidationError({'enrollment': 'An enrollment is required.'})
 
+        request = self.context.get('request')
+        if (
+            request is not None
+            and request.user.role == 'teacher'
+            and not teacher_has_active_attendance_assignment(
+                request.user, enrollment.academic_year_id, enrollment.class_section_id,
+            )
+        ):
+            raise serializers.ValidationError({
+                'enrollment': 'Teachers may only manage attendance for their assigned sections.'
+            })
+
         attendance_date = attrs.get(
             'attendance_date',
             self.instance.attendance_date if self.instance is not None else None,
@@ -1125,6 +1153,18 @@ class BulkAttendanceSerializer(serializers.Serializer):
         if class_section.classroom_id != classroom.pk:
             raise serializers.ValidationError({
                 'class_section': 'Section must belong to the selected classroom.'
+            })
+
+        request = self.context.get('request')
+        if (
+            request is not None
+            and request.user.role == 'teacher'
+            and not teacher_has_active_attendance_assignment(
+                request.user, academic_year.pk, class_section.pk,
+            )
+        ):
+            raise serializers.ValidationError({
+                'class_section': 'Teachers may only manage attendance for their assigned sections.'
             })
 
         enrollment_ids = [item['enrollment'] for item in records]

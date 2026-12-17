@@ -3846,6 +3846,20 @@ class AttendanceAPITests(APITestCase):
             role=RoleChoices.SCHOOL_ADMIN,
             school=self.school_one,
         )
+        self.teacher = User.objects.create_user(
+            username='attendance_api_teacher',
+            email='attendance-api-teacher@example.com',
+            password='StrongTestPassword123!',
+            role=RoleChoices.TEACHER,
+            school=self.school_one,
+        )
+        self.other_teacher = User.objects.create_user(
+            username='attendance_api_other_teacher',
+            email='attendance-api-other-teacher@example.com',
+            password='StrongTestPassword123!',
+            role=RoleChoices.TEACHER,
+            school=self.school_one,
+        )
         self.student_user = User.objects.create_user(
             username='attendance_api_student',
             email='attendance-api-student@example.com',
@@ -3897,6 +3911,21 @@ class AttendanceAPITests(APITestCase):
         self.other_school_section = ClassSection.objects.create(
             classroom=self.other_school_classroom,
             name='A',
+        )
+        self.subject = Subject.objects.create(
+            school=self.school_one, code='ATT-MATH', name='Attendance Mathematics',
+        )
+        self.period = PeriodTiming.objects.create(
+            school=self.school_one, period_number=1, name='Attendance Period',
+            start_time='09:00', end_time='10:00',
+        )
+        TimetableEntry.objects.create(
+            academic_year=self.academic_year,
+            class_section=self.section,
+            subject=self.subject,
+            teacher=self.teacher,
+            day_of_week=0,
+            period=self.period,
         )
         self.attendance_date = timezone.localdate()
         enrollment_start = self.attendance_date - timezone.timedelta(days=10)
@@ -4097,6 +4126,142 @@ class AttendanceAPITests(APITestCase):
         detail_url = reverse('attendance-detail', args=[created.data['id']])
         self.assertEqual(self.client.put(detail_url, {}, format='json').status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
         self.assertEqual(self.client.delete(detail_url).status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    def test_teacher_can_view_only_attendance_for_assigned_sections(self):
+        assigned = AttendanceRecord.objects.create(
+            enrollment=self.enrollment,
+            attendance_date=self.attendance_date,
+            status=AttendanceRecord.StatusChoices.PRESENT,
+        )
+        unassigned = AttendanceRecord.objects.create(
+            enrollment=self.other_school_enrollment,
+            attendance_date=self.attendance_date,
+            status=AttendanceRecord.StatusChoices.ABSENT,
+        )
+        self.client.force_authenticate(user=self.teacher)
+        response = self.client.get(self.list_url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual([item['id'] for item in response.data], [assigned.pk])
+        self.assertEqual(
+            self.client.get(reverse('attendance-detail', args=[assigned.pk])).status_code,
+            status.HTTP_200_OK,
+        )
+        self.assertEqual(
+            self.client.get(reverse('attendance-detail', args=[unassigned.pk])).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(
+            self.client.get(reverse('attendance-report-daily'), {'attendance_date': self.attendance_date.isoformat()}).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+    def test_teacher_can_mark_and_correct_attendance_with_audit_records(self):
+        self.client.force_authenticate(user=self.teacher)
+        created = self.client.post(self.list_url, self.attendance_data(), format='json')
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.data)
+        attendance = AttendanceRecord.objects.get(pk=created.data['id'])
+        self.assertEqual(attendance.marked_by, self.teacher)
+        initial_audit = AttendanceAudit.objects.get(attendance=attendance)
+        self.assertIsNone(initial_audit.old_status)
+        self.assertEqual(initial_audit.new_status, AttendanceRecord.StatusChoices.PRESENT)
+        self.assertEqual(initial_audit.changed_by, self.teacher)
+
+        corrected = self.client.patch(
+            reverse('attendance-detail', args=[attendance.pk]),
+            {'status': AttendanceRecord.StatusChoices.ABSENT, 'reason': 'Teacher verified the roll.'},
+            format='json',
+        )
+        self.assertEqual(corrected.status_code, status.HTTP_200_OK, corrected.data)
+        attendance.refresh_from_db()
+        self.assertEqual(attendance.status, AttendanceRecord.StatusChoices.ABSENT)
+        correction_audit = AttendanceAudit.objects.filter(attendance=attendance).order_by('-id').first()
+        self.assertEqual(correction_audit.old_status, AttendanceRecord.StatusChoices.PRESENT)
+        self.assertEqual(correction_audit.new_status, AttendanceRecord.StatusChoices.ABSENT)
+        self.assertEqual(correction_audit.changed_by, self.teacher)
+        self.assertEqual(correction_audit.reason, 'Teacher verified the roll.')
+
+    def test_teacher_cannot_mark_attendance_for_unassigned_or_other_school_sections(self):
+        second_section_enrollment = Enrollment.objects.create(
+            student=self.other_student,
+            academic_year=self.second_academic_year,
+            classroom=self.second_classroom,
+            class_section=self.second_classroom_section,
+            start_date=self.attendance_date - timezone.timedelta(days=10),
+        )
+        self.client.force_authenticate(user=self.teacher)
+        unassigned = self.client.post(
+            self.list_url,
+            self.attendance_data(enrollment=second_section_enrollment.pk),
+            format='json',
+        )
+        self.assertEqual(unassigned.status_code, status.HTTP_400_BAD_REQUEST)
+        cross_school = self.client.post(
+            self.list_url,
+            self.attendance_data(enrollment=self.other_school_enrollment.pk),
+            format='json',
+        )
+        self.assertEqual(cross_school.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(AttendanceRecord.objects.count(), 0)
+
+        other_assignment = TimetableEntry.objects.create(
+            academic_year=self.academic_year,
+            class_section=self.second_classroom_section,
+            subject=self.subject,
+            teacher=self.other_teacher,
+            day_of_week=1,
+            period=self.period,
+        )
+        self.assertIsNotNone(other_assignment.pk)
+        self.assertEqual(
+            self.client.get(reverse('attendance-list-create')).data,
+            [],
+        )
+
+    def test_teacher_bulk_attendance_is_atomic_and_audited(self):
+        self.client.force_authenticate(user=self.teacher)
+        response = self.client.post(self.bulk_url, self.bulk_data(), format='json')
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(response.data['marked_count'], 2)
+        self.assertEqual(AttendanceRecord.objects.filter(marked_by=self.teacher).count(), 2)
+        self.assertEqual(AttendanceAudit.objects.filter(
+            attendance__marked_by=self.teacher,
+            old_status__isnull=True,
+            changed_by=self.teacher,
+        ).count(), 2)
+
+        self.setUp_unassigned_bulk_enrollment()
+        self.assertEqual(AttendanceRecord.objects.filter(marked_by=self.teacher).count(), 2)
+
+    def setUp_unassigned_bulk_enrollment(self):
+        payload = {
+            'attendance_date': self.attendance_date.isoformat(),
+            'classroom': self.other_school_classroom.pk,
+            'class_section': self.other_school_section.pk,
+            'academic_year': self.other_school_academic_year.pk,
+            'attendance_records': [{
+                'enrollment': self.other_school_enrollment.pk,
+                'status': AttendanceRecord.StatusChoices.PRESENT,
+            }],
+        }
+        rejected = self.client.post(self.bulk_url, payload, format='json')
+        self.assertEqual(rejected.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_inactive_teacher_and_school_are_denied_attendance_access(self):
+        inactive_teacher = User.objects.create_user(
+            username='attendance_api_inactive_teacher',
+            email='attendance-api-inactive-teacher@example.com',
+            password='StrongTestPassword123!',
+            role=RoleChoices.TEACHER,
+            school=self.school_one,
+            is_active=False,
+        )
+        self.client.force_authenticate(user=inactive_teacher)
+        self.assertEqual(self.client.get(self.list_url).status_code, status.HTTP_403_FORBIDDEN)
+
+        self.school_one.active_status = False
+        self.school_one.save(update_fields=['active_status', 'updated_at'])
+        self.client.force_authenticate(user=self.teacher)
+        self.assertEqual(self.client.get(self.list_url).status_code, status.HTTP_403_FORBIDDEN)
 
     def bulk_data(self, **overrides):
         data = {

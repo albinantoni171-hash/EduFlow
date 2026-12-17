@@ -39,6 +39,7 @@ from .serializers import (
     TimetableEntryReadSerializer,
     TimetableReadFilterSerializer,
     TimetableEntrySerializer,
+    teacher_has_active_attendance_assignment,
     StudentMarkSerializer,
     BulkStudentMarkSerializer,
     MarkCorrectionSerializer,
@@ -101,6 +102,17 @@ class IsAcademicYearSchoolAdmin(IsSchoolAdmin):
             and user.role == 'school_admin'
             and bool(user.school_id)
             and user.school.active_status
+        )
+
+
+class IsAttendanceManager(BasePermission):
+    """Active school admins and teachers may work with assigned attendance."""
+
+    def has_permission(self, request, view):
+        user = request.user
+        return bool(
+            user.is_authenticated and user.is_active and user.school_id
+            and user.school.active_status and user.role in {'school_admin', 'teacher'}
         )
 
 
@@ -284,6 +296,23 @@ def _attendance_report_queryset(school, student_date_deduplication=False, **filt
             ],
         ),
     ).filter(_report_row=1).order_by()
+
+
+def _teacher_attendance_queryset(queryset, teacher):
+    assignment = TimetableEntry.objects.filter(
+        teacher_id=teacher.pk,
+        active_status=True,
+        academic_year_id=OuterRef('enrollment__academic_year_id'),
+        academic_year__school_id=teacher.school_id,
+        academic_year__active_status=True,
+        class_section_id=OuterRef('enrollment__class_section_id'),
+        class_section__active_status=True,
+        class_section__classroom__active_status=True,
+        class_section__classroom__school_id=teacher.school_id,
+    )
+    return queryset.annotate(_has_active_section_assignment=Exists(assignment)).filter(
+        _has_active_section_assignment=True,
+    )
 
 
 def _attendance_report_statistics(queryset):
@@ -1447,7 +1476,7 @@ class EnrollmentDetailView(APIView):
 
 
 class AttendanceListCreateView(APIView):
-    permission_classes = [IsAcademicYearSchoolAdmin]
+    permission_classes = [IsAttendanceManager]
     serializer_class = AttendanceRecordSerializer
 
     def get(self, request, *args, **kwargs):
@@ -1462,20 +1491,30 @@ class AttendanceListCreateView(APIView):
             'enrollment__class_section',
             'marked_by',
         ).order_by('-attendance_date', 'enrollment_id')
+        if request.user.role == 'teacher':
+            attendance_records = _teacher_attendance_queryset(attendance_records, request.user)
         serializer = self.serializer_class(attendance_records, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
     def post(self, request, *args, **kwargs):
-        serializer = self.serializer_class(
-            data=request.data,
-            context={'request': request},
-        )
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
-        reason = serializer.validated_data.get('reason', '').strip()
         try:
             with transaction.atomic():
+                _lock_school_for_scheduling(request.user.school_id)
+                serializer = self.serializer_class(
+                    data=request.data,
+                    context={'request': request},
+                )
+                if not serializer.is_valid():
+                    return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+                enrollment = serializer.validated_data['enrollment']
+                if request.user.role == 'teacher' and not teacher_has_active_attendance_assignment(
+                    request.user, enrollment.academic_year_id, enrollment.class_section_id,
+                ):
+                    return Response(
+                        {'detail': 'You may only mark attendance for your assigned sections.'},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+                reason = serializer.validated_data.get('reason', '').strip()
                 attendance = serializer.save(marked_by=request.user)
                 AttendanceAudit.objects.create(
                     attendance=attendance,
@@ -1494,21 +1533,19 @@ class AttendanceListCreateView(APIView):
 
 
 class AttendanceDetailView(APIView):
-    permission_classes = [IsAcademicYearSchoolAdmin]
+    permission_classes = [IsAttendanceManager]
     serializer_class = AttendanceRecordSerializer
 
-    def get_object(self, request, pk):
-        try:
-            return AttendanceRecord.objects.select_related(
-                'enrollment',
-                'enrollment__student',
-                'marked_by',
-            ).get(
-                pk=pk,
-                enrollment__student__school=request.user.school,
-            )
-        except AttendanceRecord.DoesNotExist:
-            return None
+    def get_object(self, request, pk, *, for_update=False):
+        queryset = AttendanceRecord.objects.select_related(
+            'enrollment', 'enrollment__academic_year',
+            'enrollment__class_section__classroom', 'enrollment__student', 'marked_by',
+        ).filter(pk=pk, enrollment__student__school=request.user.school)
+        if for_update:
+            queryset = queryset.select_for_update()
+        if request.user.role == 'teacher':
+            queryset = _teacher_attendance_queryset(queryset, request.user)
+        return queryset.first()
 
     def get(self, request, pk, *args, **kwargs):
         attendance = self.get_object(request, pk)
@@ -1517,24 +1554,23 @@ class AttendanceDetailView(APIView):
         return Response(self.serializer_class(attendance).data, status=status.HTTP_200_OK)
 
     def patch(self, request, pk, *args, **kwargs):
-        attendance = self.get_object(request, pk)
-        if attendance is None:
-            return Response({'msg': 'Attendance record not found'}, status=status.HTTP_404_NOT_FOUND)
-
-        serializer = self.serializer_class(
-            attendance,
-            data=request.data,
-            partial=True,
-            context={'request': request},
-        )
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
-        old_status = attendance.status
-        new_status = serializer.validated_data.get('status', old_status)
-        reason = serializer.validated_data.get('reason', '').strip()
         try:
             with transaction.atomic():
+                _lock_school_for_scheduling(request.user.school_id)
+                attendance = self.get_object(request, pk, for_update=True)
+                if attendance is None:
+                    return Response({'msg': 'Attendance record not found'}, status=status.HTTP_404_NOT_FOUND)
+                serializer = self.serializer_class(
+                    attendance,
+                    data=request.data,
+                    partial=True,
+                    context={'request': request},
+                )
+                if not serializer.is_valid():
+                    return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+                old_status = attendance.status
+                new_status = serializer.validated_data.get('status', old_status)
+                reason = serializer.validated_data.get('reason', '').strip()
                 attendance = serializer.save()
                 if new_status != old_status:
                     AttendanceAudit.objects.create(
@@ -1554,22 +1590,22 @@ class AttendanceDetailView(APIView):
 
 
 class AttendanceBulkCreateView(APIView):
-    permission_classes = [IsAcademicYearSchoolAdmin]
+    permission_classes = [IsAttendanceManager]
     serializer_class = BulkAttendanceSerializer
 
     def post(self, request, *args, **kwargs):
-        serializer = self.serializer_class(
-            data=request.data,
-            context={'request': request},
-        )
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
-        data = serializer.validated_data
-        requested_items = data['attendance_records']
-        enrollment_ids = [item['enrollment'].pk for item in requested_items]
         try:
             with transaction.atomic():
+                _lock_school_for_scheduling(request.user.school_id)
+                serializer = self.serializer_class(
+                    data=request.data,
+                    context={'request': request},
+                )
+                if not serializer.is_valid():
+                    return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+                data = serializer.validated_data
+                requested_items = data['attendance_records']
+                enrollment_ids = [item['enrollment'].pk for item in requested_items]
                 locked_enrollments = Enrollment.objects.select_for_update().filter(
                     pk__in=enrollment_ids,
                     student__school=request.user.school,
